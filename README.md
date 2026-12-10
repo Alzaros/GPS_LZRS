@@ -18,7 +18,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
 - **Offline map**: download the map around a route (button on the route card), and automatic downloads on Wi-Fi around favourites (home area, and home-to-favourite boxes), refreshed every 30 days. Routing and traffic still need a connection.
 - **While driving**: if traffic reveals a route at least 1 min faster, it is offered (accept / ignore); the mode can be changed from the bottom bar. On arrival, the real trip time is shown against the forecast.
-- **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point.
+- **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point. The last 10 destinations picked from the search are listed when the search field is focused (newest first, no duplicates, × to remove one).
 
 - **Danger zones**: legal speed-camera zones from the official fixed camera list (Ministère de l'Intérieur, data.gouv.fr, refreshed weekly, cached offline): 4 km on motorways, 300 m in town, 2 km elsewhere, with the camera at a random place inside. One beep on entry and a banner while inside. Exact camera positions are never shown.
 

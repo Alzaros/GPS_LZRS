@@ -49,6 +49,9 @@ class _MapScreenState extends State<MapScreen> {
   final _beepPlayer = AudioPlayer();
   double? _autoZoom;
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  final _recentStore = RecentStore();
+  List<Place> _recent = [];
 
   MapLibreMapController? _map;
   bool _styleReady = false;
@@ -130,6 +133,7 @@ class _MapScreenState extends State<MapScreen> {
     _beepPlayer.dispose();
     _proposalTimer?.cancel();
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -140,6 +144,7 @@ class _MapScreenState extends State<MapScreen> {
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final reports = await _reportStore.load();
+    final recent = await _recentStore.load();
     if (!mounted) return;
     setState(() {
       _mode = mode;
@@ -148,6 +153,10 @@ class _MapScreenState extends State<MapScreen> {
       _themeMode = themeMode;
       _favorites = favs;
       _reportCount = reports.length;
+      _recent = recent;
+    });
+    _searchFocus.addListener(() {
+      if (mounted) setState(() {});
     });
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
@@ -1198,6 +1207,7 @@ class _MapScreenState extends State<MapScreen> {
                 Expanded(
                   child: TextField(
                     controller: _searchCtrl,
+                    focusNode: _searchFocus,
                     onChanged: _onSearchChanged,
                     decoration: InputDecoration(
                       hintText: tr('Où va-t-on ?', 'Where to?'),
@@ -1231,11 +1241,19 @@ class _MapScreenState extends State<MapScreen> {
                       leading: const Icon(Icons.place_outlined),
                       title: Text(r.name),
                       subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
-                      onTap: () => _selectDestination(r),
+                      onTap: () {
+                        _addRecent(r);
+                        _selectDestination(r);
+                      },
                     ),
                 ],
               ),
             )
+          else if (_destination == null &&
+              _searchFocus.hasFocus &&
+              _searchCtrl.text.trim().length < 3 &&
+              _recent.isNotEmpty)
+            _buildRecent()
           else if (_destination == null)
             Padding(
               padding: const EdgeInsets.only(top: 8),
@@ -1270,6 +1288,55 @@ class _MapScreenState extends State<MapScreen> {
         ],
       ),
     );
+  }
+
+  /// Last searched destinations, shown while the search field is focused.
+  Widget _buildRecent() {
+    return Card(
+      margin: const EdgeInsets.only(top: 8),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.5,
+        ),
+        child: ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Text(
+                tr('Destinations récentes', 'Recent destinations'),
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+            ),
+            for (final r in _recent)
+              ListTile(
+                dense: true,
+                leading: const Icon(Icons.history),
+                title: Text(r.name),
+                subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
+                onTap: () {
+                  _addRecent(r);
+                  _selectDestination(r);
+                },
+                trailing: IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  tooltip: tr('Retirer', 'Remove'),
+                  onPressed: () async {
+                    final list = await _recentStore.remove(r);
+                    if (mounted) setState(() => _recent = list);
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addRecent(Place p) async {
+    final list = await _recentStore.add(p);
+    if (mounted) setState(() => _recent = list);
   }
 
   Widget _buildNavigationTop() {
