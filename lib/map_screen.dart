@@ -11,6 +11,7 @@ import 'geo.dart';
 import 'navigation.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
+import 'services/offline_routing.dart';
 import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
@@ -24,7 +25,7 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  final _routing = RoutingService(null, SignalsService());
+  final _routing = RoutingService(null, SignalsService(), OfflineRouter());
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();
@@ -1344,6 +1345,12 @@ class _MapScreenState extends State<MapScreen> {
                   label: Text(
                     'trafic +${formatDuration(r.trafficDelaySeconds)}',
                   ),
+                  visualDensity: VisualDensity.compact,
+                ),
+              if (r.ownEngine)
+                const Chip(
+                  avatar: Icon(Icons.alt_route, size: 16),
+                  label: Text('moteur LZRS'),
                   visualDensity: VisualDensity.compact,
                 ),
               if (r.hasToll)

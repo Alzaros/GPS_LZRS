@@ -54,6 +54,19 @@ jobs:
           TOMTOM_KEY: ${{ secrets.TOMTOMSECRET || secrets.TOMTOM_KEY }}
         run: flutter build ios --release --no-codesign --dart-define=TOMTOM_KEY="$TOMTOM_KEY"
 
+      # On-device routing engine: graph published by the "Routing tiles"
+      # workflow. Without it the app simply routes with TomTom.
+      - name: Add routing tiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download routing-tiles -R "$GITHUB_REPOSITORY" -p valhalla_tiles.tar.gz -O tiles.tar.gz; then
+            gunzip -c tiles.tar.gz > build/ios/iphoneos/Runner.app/valhalla_tiles.tar
+            ls -lh build/ios/iphoneos/Runner.app/valhalla_tiles.tar
+          else
+            echo "::warning::No routing-tiles release yet: this build routes with TomTom only"
+          fi
+
       - name: Package .ipa
         run: |
           mkdir -p Payload

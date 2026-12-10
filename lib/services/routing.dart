@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../config.dart';
 import '../geo.dart';
+import 'offline_routing.dart';
 import 'signals.dart';
 
 /// A guidance instruction (for the arrow + distance banner).
@@ -48,6 +49,10 @@ class RouteResult {
 
   /// Traffic lights / stop signs on the route (Rapide mode only, if known).
   ControlCount? controls;
+
+  /// True when the road choice comes from the on-device engine (Valhalla),
+  /// false for a TomTom route.
+  bool ownEngine = false;
 
   RouteResult({
     required this.label,
@@ -116,28 +121,44 @@ enum RouteMode {
 class RoutingService {
   final http.Client _client;
   final SignalsService? _signals;
-  RoutingService([http.Client? client, SignalsService? signals])
+  final OfflineRouter? _offline;
+  RoutingService([http.Client? client, SignalsService? signals, OfflineRouter? offline])
       : _client = client ?? http.Client(),
-        _signals = signals;
+        _signals = signals,
+        _offline = offline;
 
   /// Plans a route.
   ///
-  /// See [RouteMode]. In [RouteMode.chill], several variants that avoid
-  /// motorways and major roads are computed, and the one with the least
-  /// motorway is kept as long as it costs at most [maxDetourMinutes] more than
-  /// the fastest. Travel times always use legal speeds, traffic included.
+  /// See [RouteMode]. When the app ships routing tiles covering both points,
+  /// the on-device engine chooses the roads and TomTom only adds live traffic
+  /// (travel time, jams, speed limits) to the chosen routes; elsewhere, or if
+  /// the engine fails, TomTom routing is used as before.
+  ///
+  /// In [RouteMode.chill], several variants that avoid motorways and major
+  /// roads are computed, and the one with the least motorway is kept as long
+  /// as it costs at most [maxDetourMinutes] more than the fastest. Travel
+  /// times always use legal speeds, traffic included.
   Future<RoutePlan> plan(
     LatLon from,
     LatLon to, {
     required RouteMode mode,
     required int maxDetourMinutes,
   }) async {
+    final offline = _offline;
+    if (offline != null && await offline.isAvailable()) {
+      try {
+        return await _planOwnEngine(offline, from, to, mode, maxDetourMinutes);
+      } on OfflineUnavailable {
+        // Outside the installed region: TomTom below.
+      }
+    }
     if (mode == RouteMode.normal) {
       final normal = await _route(from, to, label: 'Normal', routeType: 'eco');
       return RoutePlan(normal, normal);
     }
     if (mode == RouteMode.fast) {
-      final best = await _fastest(from, to);
+      final best = await _pickFastest(
+          await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3));
       return RoutePlan(best, best);
     }
     final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest');
@@ -152,26 +173,119 @@ class RoutingService {
           label: 'Chill', routeType: 'thrilling', extraAvoid: ['motorways']),
     ]);
     candidates.addAll(variants.whereType<RouteResult>());
-
-    final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
-    final ok = candidates.where((r) => r.travelTimeSeconds <= limit).toList()
-      ..sort((a, b) {
-        // Least motorway first (in 5% buckets), then shortest travel time.
-        final sa = (a.motorwayShare * 20).round();
-        final sb = (b.motorwayShare * 20).round();
-        if (sa != sb) return sa.compareTo(sb);
-        return a.travelTimeSeconds.compareTo(b.travelTimeSeconds);
-      });
-    return RoutePlan(ok.first, fastest);
+    return RoutePlan(pickChill(candidates, fastest, maxDetourMinutes), fastest);
   }
 
-  /// Rapide mode: compares TomTom alternatives on live travel time plus a
-  /// small penalty per traffic light and stop sign, so a route that is
-  /// 1 min shorter on paper but crosses many lights loses to a smoother one.
-  Future<RouteResult> _fastest(LatLon from, LatLon to) async {
-    final routes = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3);
+  /// Same modes as [plan], with roads chosen by the on-device engine.
+  /// Throws [OfflineUnavailable] when the engine cannot route these points.
+  Future<RoutePlan> _planOwnEngine(
+      OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes) async {
+    switch (mode) {
+      case RouteMode.normal:
+        final normal = await _withTraffic((await engine.routes(from, to, EngineProfile.normal)).first);
+        return RoutePlan(normal, normal);
+
+      case RouteMode.fast:
+        final own = await _withTraffic((await engine.routes(from, to, EngineProfile.fastest)).first);
+        // TomTom's own live-traffic alternatives compete with ours.
+        final candidates = [own];
+        try {
+          candidates.addAll(await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2));
+        } catch (_) {
+          // Offline or no key: our route alone.
+        }
+        final best = await _pickFastest(candidates);
+        return RoutePlan(best, best);
+
+      case RouteMode.chill:
+        final fastestRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
+        if (maxDetourMinutes <= 0) {
+          final fastest = await _withTraffic(fastestRaw);
+          return RoutePlan(fastest, fastest);
+        }
+        final variants = await Future.wait([
+          for (final p in EngineProfile.chill) _tryEngine(engine, from, to, p),
+        ]);
+        // Fastest first, then the variants from calmest to least calm.
+        final unique = distinctRoutes([fastestRaw, ...variants.whereType<RouteResult>()]);
+        final withTraffic = await Future.wait(unique.map(_withTraffic));
+        final fastest = withTraffic.first;
+        final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
+        final calmest = withTraffic.skip(1).where((r) => r.travelTimeSeconds <= limit).firstOrNull;
+        return RoutePlan(calmest ?? fastest, fastest);
+    }
+  }
+
+  Future<RouteResult?> _tryEngine(OfflineRouter engine, LatLon from, LatLon to, EngineProfile p) async {
+    try {
+      return (await engine.routes(from, to, p)).first;
+    } on OfflineUnavailable {
+      return null;
+    }
+  }
+
+  /// Keeps the roads of [own] and asks TomTom for live travel time, jams,
+  /// speed limits and guidance along exactly those roads (route
+  /// reconstruction from supporting points). Without a key or a connection,
+  /// [own] is returned unchanged with legal-speed times.
+  Future<RouteResult> _withTraffic(RouteResult own) async {
+    own.ownEngine = true;
+    if (Config.tomtomKey.isEmpty || own.points.length < 2) return own;
+    try {
+      final r = await _reconstruct(own);
+      // A reconstruction that drifts from our roads is not trusted.
+      if ((r.lengthMeters - own.lengthMeters).abs() > own.lengthMeters * 0.05 + 200) return own;
+      r.ownEngine = true;
+      if (r.speedLimits.isEmpty && own.speedLimits.isNotEmpty) {
+        return RouteResult(
+          label: r.label,
+          points: r.points,
+          travelTimeSeconds: r.travelTimeSeconds,
+          trafficDelaySeconds: r.trafficDelaySeconds,
+          lengthMeters: r.lengthMeters,
+          motorwayMeters: r.motorwayMeters,
+          hasToll: r.hasToll,
+          maneuvers: r.maneuvers.isEmpty ? own.maneuvers : r.maneuvers,
+          traffic: r.traffic,
+          speedLimits: own.speedLimits,
+          motorwayRanges: r.motorwayRanges,
+        )..ownEngine = true;
+      }
+      return r;
+    } catch (_) {
+      return own;
+    }
+  }
+
+  Future<RouteResult> _reconstruct(RouteResult own) async {
+    final from = own.points.first, to = own.points.last;
+    final locations = '${from.lat},${from.lon}:${to.lat},${to.lon}';
+    final body = jsonEncode({
+      'supportingPoints': [
+        for (final p in thinPoints(own.points, own.cumulated, maxPoints: 1500))
+          {'latitude': p.lat, 'longitude': p.lon},
+      ],
+    });
+    final uri = Uri.https('api.tomtom.com', '/routing/1/calculateRoute/$locations/json', {
+      'key': [Config.tomtomKey],
+      'travelMode': ['car'],
+      'traffic': ['true'],
+      'sectionType': ['motorway', 'traffic', 'toll', 'speedLimit'],
+      'instructionsType': ['text'],
+      'language': ['fr-FR'],
+    });
+    final res = await _client.post(uri, headers: {'Content-Type': 'application/json'}, body: body);
+    if (res.statusCode != 200) throw RoutingException('Reconstruction impossible (${res.statusCode}).');
+    return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
+  }
+
+  /// Rapide mode: compares alternatives on live travel time plus a small
+  /// penalty per traffic light and stop sign, so a route that is 1 min
+  /// shorter on paper but crosses many lights loses to a smoother one.
+  Future<RouteResult> _pickFastest(List<RouteResult> routes) async {
+    routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
     final signals = _signals;
-    if (signals == null) return routes.first;
+    if (signals == null || routes.length < 2) return routes.first;
     final counts = await signals.count([for (final r in routes) r.points]);
     if (counts == null) return routes.first;
     for (var i = 0; i < routes.length; i++) {
@@ -313,4 +427,49 @@ class RoutingService {
       motorwayRanges: motorwayRanges,
     );
   }
+}
+
+/// Chill choice: the route with the least motorway (in 5% buckets, then the
+/// quickest) among those costing at most [maxDetourMinutes] more than
+/// [fastest].
+RouteResult pickChill(List<RouteResult> candidates, RouteResult fastest, int maxDetourMinutes) {
+  final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
+  final ok = candidates.where((r) => r.travelTimeSeconds <= limit).toList()
+    ..sort((a, b) {
+      final sa = (a.motorwayShare * 20).round();
+      final sb = (b.motorwayShare * 20).round();
+      if (sa != sb) return sa.compareTo(sb);
+      return a.travelTimeSeconds.compareTo(b.travelTimeSeconds);
+    });
+  return ok.isEmpty ? fastest : ok.first;
+}
+
+/// Drops routes that are near copies of an earlier one (same length within
+/// 0.5% and same time within 2%), to save TomTom requests.
+List<RouteResult> distinctRoutes(List<RouteResult> routes) {
+  final kept = <RouteResult>[];
+  for (final r in routes) {
+    final dup = kept.any((k) =>
+        (k.lengthMeters - r.lengthMeters).abs() <= k.lengthMeters * 0.005 &&
+        (k.travelTimeSeconds - r.travelTimeSeconds).abs() <= k.travelTimeSeconds * 0.02);
+    if (!dup) kept.add(r);
+  }
+  return kept;
+}
+
+/// At most [maxPoints] points of [points], evenly spaced along the line,
+/// always keeping the first and last one.
+List<LatLon> thinPoints(List<LatLon> points, List<double> cumulated, {required int maxPoints}) {
+  if (points.length <= maxPoints) return points;
+  final step = cumulated.last / (maxPoints - 1);
+  final out = <LatLon>[points.first];
+  var nextAt = step;
+  for (var i = 1; i < points.length - 1; i++) {
+    if (cumulated[i] >= nextAt) {
+      out.add(points[i]);
+      nextAt = cumulated[i] + step;
+    }
+  }
+  out.add(points.last);
+  return out;
 }
