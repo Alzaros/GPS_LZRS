@@ -16,6 +16,7 @@ import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
 import 'services/signals.dart';
+import 'services/tolls.dart';
 
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
@@ -31,6 +32,13 @@ class _MapScreenState extends State<MapScreen> {
   final _settings = SettingsStore();
   final _dangerZones = DangerZoneService();
   final _offlineAuto = OfflineAutoService();
+  final _tollSaver = TollSaverService();
+
+  // Péage malin: per-trip checkbox, off by default.
+  bool _tollSaverOn = false;
+  bool _tollLoading = false;
+  TollPlan? _tollPlan;
+  final Set<int> _tollAlerted = {};
   StreamSubscription<bool>? _wifiSub;
   final _beepPlayer = AudioPlayer();
   double? _autoZoom;
@@ -306,6 +314,9 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _selectDestination(Place place) async {
     FocusScope.of(context).unfocus();
     setState(() {
+      _tollSaverOn = false;
+      _tollPlan = null;
+      _tollAlerted.clear();
       _destination = place;
       _results = [];
       _searchCtrl.text = place.name;
@@ -348,6 +359,9 @@ class _MapScreenState extends State<MapScreen> {
       _zoneAlerted.clear();
       _zones = const [];
     });
+    // Recompute the toll split when the route changes before departure; while
+    // driving, keep the original suggestion (exiting makes the app reroute).
+    if (_tollSaverOn && !_navigating) _toggleTollSaver(true);
     // Danger zones are computed in the background (camera list may download once).
     _dangerZones.zonesFor(plan.chosen).then((z) {
       if (mounted && identical(_plan, plan)) setState(() => _zones = z);
@@ -536,6 +550,7 @@ class _MapScreenState extends State<MapScreen> {
     }
     _checkAlerts(g, route);
     _checkDangerZones(g);
+    _checkTollStops();
   }
 
   /// Sound alert when approaching a reported slowdown on the route.
@@ -680,6 +695,71 @@ class _MapScreenState extends State<MapScreen> {
         duration: Duration(seconds: 6),
       ),
     );
+  }
+
+  // ---------------------------------------------------------------- Péage malin
+
+  Future<void> _toggleTollSaver(bool on) async {
+    setState(() {
+      _tollSaverOn = on;
+      _tollPlan = null;
+      _tollAlerted.clear();
+    });
+    final route = _plan?.chosen;
+    if (!on || route == null) return;
+    setState(() => _tollLoading = true);
+    final plan = await _tollSaver.planFor(route);
+    if (!mounted) return;
+    setState(() {
+      _tollPlan = plan;
+      _tollLoading = false;
+    });
+  }
+
+  /// Announces each suggested exit when it is about 1.5 km away.
+  void _checkTollStops() {
+    final plan = _tollPlan, pos = _position;
+    if (!_tollSaverOn || plan == null || pos == null) return;
+    for (final s in plan.stops) {
+      if (_tollAlerted.contains(s.index)) continue;
+      if (distanceMeters(pos, s.position) < 1500) {
+        _tollAlerted.add(s.index);
+        _beep();
+        setState(() => _alertText = 'Péage malin : sors à ${s.name}, paie et reprends un ticket');
+        Timer(const Duration(seconds: 20), () {
+          if (mounted) setState(() => _alertText = null);
+        });
+      }
+    }
+  }
+
+  Widget _buildTollSaver(RouteResult r) {
+    final plan = _tollPlan;
+    String? info;
+    if (_tollSaverOn) {
+      if (_tollLoading) {
+        info = 'Calcul…';
+      } else if (plan == null) {
+        info = "Pas d'économie d'au moins 2 € sur ce trajet (ou péage pas encore couvert).";
+      } else {
+        final names = plan.stops.map((s) => s.name).join(', ');
+        info = '${plan.saving.toStringAsFixed(2).replaceAll('.', ',')} € économisés '
+            '(${plan.splitPrice.toStringAsFixed(2).replaceAll('.', ',')} € au lieu de '
+            '${plan.fullPrice.toStringAsFixed(2).replaceAll('.', ',')} €). '
+            'Sors et reprends un ticket à : $names.';
+      }
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      CheckboxListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        controlAffinity: ListTileControlAffinity.leading,
+        title: const Text('Péage malin'),
+        value: _tollSaverOn,
+        onChanged: (v) => _toggleTollSaver(v ?? false),
+      ),
+      if (info != null) Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(info)),
+    ]);
   }
 
   // ---------------------------------------------------------------- Offline map
@@ -1402,6 +1482,7 @@ class _MapScreenState extends State<MapScreen> {
                 ),
             ],
           ),
+          if (r.hasToll) _buildTollSaver(r),
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
