@@ -62,6 +62,10 @@ class RouteResult {
   /// TomTom could not reconstruct). Such a time must not be compared with
   /// live-traffic times. [trafficIssue] says why, for display.
   bool liveTraffic = true;
+
+  /// Meters on motorway, trunk or A../N.. roads (own engine only; null when
+  /// unknown). Chill keeps the route with the least of it.
+  double? majorRoadMeters;
   String? trafficIssue;
 
   RouteResult({

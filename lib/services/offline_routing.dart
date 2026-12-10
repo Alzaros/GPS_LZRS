@@ -8,27 +8,67 @@ import 'routing.dart';
 /// Costing preferences sent to the on-device engine.
 ///
 /// `useHighways` goes from 0 (avoid motorways and trunk roads as much as
-/// possible) to 1 (prefer them). Unpaved roads are always excluded.
+/// possible) to 1 (prefer them). Unpaved roads are always excluded. The
+/// `exclude*` flags are the per-trip "sans péage / autoroute / ferry"
+/// choices: hard exclusions (the route fails rather than use them).
 class EngineProfile {
   final String label;
   final double useHighways;
   final double useTolls;
+
+  /// 0 = pure time, 1 = pure distance. A little distance weight keeps routes
+  /// on the direct line through town instead of long fast detours.
+  final double useDistance;
+  final bool shortest;
+  final bool excludeTolls;
+  final bool excludeHighways;
+  final bool excludeFerries;
   final int alternates;
-  const EngineProfile(this.label, {required this.useHighways, this.useTolls = 0.5, this.alternates = 0});
+  const EngineProfile(
+    this.label, {
+    required this.useHighways,
+    this.useTolls = 0.5,
+    this.useDistance = 0.0,
+    this.shortest = false,
+    this.excludeTolls = false,
+    this.excludeHighways = false,
+    this.excludeFerries = false,
+    this.alternates = 0,
+  });
 
   /// Rapide: fastest legal route, any road.
   static const fastest = EngineProfile('Rapide', useHighways: 1.0);
 
-  /// Normal: Valhalla's balanced default.
-  static const normal = EngineProfile('Normal', useHighways: 0.5);
+  /// Normal: Valhalla's balanced default, slightly drawn to the direct line.
+  static const normal = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.2);
+
+  /// Shortest distance: only the reference for the "never more than twice
+  /// the distance" rule.
+  static const shortestDistance = EngineProfile('Court', useHighways: 0.5, shortest: true);
 
   /// Chill, calmest first: from "no big roads at all" to "a few if it saves
-  /// a lot". The calmest one within the detour slider is kept.
+  /// a lot". The route with the least motorway / trunk / N-road within the
+  /// detour slider is kept.
   static const chill = [
+    EngineProfile('Chill', useHighways: 0.0, useTolls: 0.2, useDistance: 0.3),
     EngineProfile('Chill', useHighways: 0.0, useTolls: 0.2),
     EngineProfile('Chill', useHighways: 0.1, useTolls: 0.3),
     EngineProfile('Chill', useHighways: 0.3, useTolls: 0.4),
   ];
+
+  /// The same profile with the per-trip exclusions added.
+  EngineProfile withAvoid({bool tolls = false, bool motorways = false, bool ferries = false}) =>
+      EngineProfile(
+        label,
+        useHighways: motorways ? 0.0 : useHighways,
+        useTolls: tolls ? 0.0 : useTolls,
+        useDistance: useDistance,
+        shortest: shortest,
+        excludeTolls: excludeTolls || tolls,
+        excludeHighways: excludeHighways || motorways,
+        excludeFerries: excludeFerries || ferries,
+        alternates: alternates,
+      );
 }
 
 /// Thrown when the engine cannot route these points (outside the installed
@@ -100,9 +140,14 @@ class OfflineRouter {
           'auto': {
             'use_highways': p.useHighways,
             'use_tolls': p.useTolls,
+            'use_distance': p.useDistance,
+            if (p.shortest) 'shortest': true,
             'exclude_unpaved': true,
             'use_tracks': 0.0,
             'use_living_streets': 0.1,
+            if (p.excludeTolls) 'exclude_tolls': true,
+            if (p.excludeHighways) 'exclude_highways': true,
+            if (p.excludeFerries) ...{'exclude_ferries': true, 'use_ferry': 0.0},
           },
         },
         if (p.alternates > 0) 'alternates': p.alternates,
@@ -118,6 +163,7 @@ class OfflineRouter {
         'filters': {
           'attributes': [
             'edge.road_class',
+            'edge.names',
             'edge.speed_limit',
             'edge.toll',
             'edge.begin_shape_index',
@@ -150,6 +196,7 @@ class OfflineRouter {
     }
 
     var motorway = 0.0;
+    var major = 0.0;
     var hasToll = summary['has_toll'] == true;
     final motorwayRanges = <(double, double)>[];
     final speedLimits = <SpeedLimitSection>[];
@@ -161,6 +208,7 @@ class OfflineRouter {
         motorway += end - start;
         _extend(motorwayRanges, start, end);
       }
+      if (isMajorRoad(e)) major += end - start;
       final limit = (e['speed_limit'] as num?)?.toInt();
       // 0 = unknown, 255 = unlimited in Valhalla.
       if (limit != null && limit > 0 && limit < 255) {
@@ -188,7 +236,23 @@ class OfflineRouter {
     );
     return result
       ..ownEngine = true
-      ..liveTraffic = false;
+      ..liveTraffic = false
+      ..majorRoadMeters = major;
+  }
+
+  static final _majorRef = RegExp(r'^\s*[AN]\s?\d');
+
+  /// Motorway, trunk or any road numbered A.. / N..: what Chill avoids.
+  static bool isMajorRoad(Map<String, dynamic> edge) {
+    final cls = edge['road_class'];
+    if (cls == 'motorway' || cls == 'trunk') return true;
+    final names = edge['names'];
+    if (names is List) {
+      for (final n in names) {
+        if (n is String && _majorRef.hasMatch(n)) return true;
+      }
+    }
+    return false;
   }
 
   static void _extend(List<(double, double)> ranges, double start, double end) {

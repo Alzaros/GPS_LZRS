@@ -100,6 +100,11 @@ public class ValhallaRouterPlugin: NSObject, FlutterPlugin {
         // Tiles are memory-mapped from the extract; keep the cache small on a phone.
         mjolnir["max_cache_size"] = 100_000_000
         config["mjolnir"] = mjolnir
+        // Per-trip "sans péage / autoroute / ferry" are hard exclusions.
+        if var limits = config["service_limits"] as? [String: Any] {
+            limits["allow_hard_exclusions"] = true
+            config["service_limits"] = limits
+        }
 
         let dir = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
