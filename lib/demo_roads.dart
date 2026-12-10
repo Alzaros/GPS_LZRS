@@ -103,7 +103,50 @@ class DemoRoads {
   /// Per node: (to, meters, road index).
   final _edges = <List<(int, double, int)>>[];
 
-  static const _kmh = [110.0, 90.0, 60.0, 50.0, 45.0, 30.0];
+  /// Average speeds actually reached in town (lights, priorities, parked
+  /// cars), not the legal limits: Bordeaux streets rarely average more than
+  /// 20-30 km/h even with no traffic.
+  static const _kmh = [85.0, 65.0, 38.0, 34.0, 30.0, 24.0];
+
+  /// Seconds lost at each crossing (3+ streets meet), at a crossing with a
+  /// main road (in town almost always traffic lights, often a tram too:
+  /// average wait), and at each turn.
+  static const _crossingSeconds = 3.0;
+  static const _lightSeconds = 10.0;
+  static const _turnSeconds = 6.0;
+
+  /// Per node: 0 = plain point, 1 = crossing, 2 = crossing with a main road.
+  late final List<int> _junction = () {
+    final names = List.generate(_nodes.length, (_) => <String>{});
+    final seen = List.generate(_nodes.length, (_) => <int>{});
+    final main = List<bool>.filled(_nodes.length, false);
+    for (var u = 0; u < _nodes.length; u++) {
+      for (final (v, _, ri) in _edges[u]) {
+        seen[u].add(v);
+        seen[v].add(u);
+        final r = roads[ri];
+        names[u].add(r.$3);
+        names[v].add(r.$3);
+        if (r.$1 >= 2 && r.$1 <= 3) main[u] = main[v] = true;
+      }
+    }
+    return [
+      for (var i = 0; i < _nodes.length; i++)
+        // A real crossing joins different streets (not a bend or a split of
+        // the same one).
+        seen[i].length <= 2 || names[i].length < 2 ? 0 : (main[i] ? 2 : 1),
+    ];
+  }();
+
+  /// Seconds to drive edge u->v of road [ri], coming from road [prevRoad].
+  double _edgeSeconds(int v, double meters, int ri, int prevRoad) {
+    var t = meters / (_kmh[roads[ri].$1] / 3.6);
+    final j = _junction[v];
+    if (j == 1) t += _crossingSeconds;
+    if (j == 2) t += _lightSeconds;
+    if (prevRoad >= 0 && prevRoad != ri && roads[prevRoad].$3 != roads[ri].$3) t += _turnSeconds;
+    return t;
+  }
   static const _limits = [90, 90, 50, 50, 50, 30];
 
   int _node(LatLon p) {
@@ -197,7 +240,7 @@ class DemoRoads {
       if (u == to) break;
       for (final (v, m, ri) in _edges[u]) {
         final c = roads[ri].$1;
-        var cost = m / (_kmh[c] / 3.6) * weight[c];
+        var cost = _edgeSeconds(v, m, ri, prevRoad[u]) * weight[c];
         if (penalised.contains(u * 31 + v)) cost *= 1.6;
         final nd = d + cost;
         if (nd < dist[v]) {
@@ -217,24 +260,29 @@ class DemoRoads {
     return out.reversed.toList();
   }
 
-  /// Up to three different routes, best first for [mode].
+  /// Up to three different routes for the trip. The set and each route's
+  /// time do not depend on [mode]: the mode only decides which one is
+  /// preselected (see Demo.plan), so the same trip shows the same times.
   List<RouteResult> routes(LatLon a, LatLon b, RouteMode mode, RouteAvoid avoid) {
-    final weight = switch (mode) {
-      RouteMode.fast => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-      RouteMode.normal => [1.1, 1.05, 1.0, 1.0, 1.0, 1.1],
-      RouteMode.chill => [3.0, 2.5, 1.6, 1.1, 1.0, 1.0],
-    };
-    if (avoid.motorways) weight[0] = 50;
+    List<double> w(List<double> base) => [
+          avoid.motorways ? 50.0 : base[0],
+          ...base.skip(1),
+        ];
+    final quickest = w([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+    final calm = w([3.0, 2.5, 1.6, 1.1, 1.0, 1.0]);
     final from = _nearest(a), to = _nearest(b);
     final used = <int>{};
     final out = <RouteResult>[];
-    for (var k = 0; k < 3; k++) {
+    final seenKeys = <String>{};
+    for (final weight in [quickest, calm, quickest]) {
       final p = _path(from, to, weight, used);
       if (p == null) break;
       for (var i = 1; i < p.length; i++) {
         used.add(p[i - 1].$1 * 31 + p[i].$1);
       }
-      out.add(_toRoute(p, 'abc'[k]));
+      final r = _toRoute(p, 'abc'[out.length]);
+      final key = '${r.lengthMeters.round()}';
+      if (seenKeys.add(key)) out.add(r);
     }
     return out;
   }
@@ -249,7 +297,7 @@ class DemoRoads {
     for (var i = 1; i < path.length; i++) {
       final c = roads[path[i].$2].$1;
       final seg = cum[i] - cum[i - 1];
-      seconds += seg / (_kmh[c] / 3.6);
+      seconds += _edgeSeconds(path[i].$1, seg, path[i].$2, i > 1 ? path[i - 1].$2 : -1);
       if (c == 0) {
         motorway += seg;
         if (ranges.isNotEmpty && ranges.last.$2 == cum[i - 1]) {

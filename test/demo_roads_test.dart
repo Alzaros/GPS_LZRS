@@ -22,4 +22,22 @@ void main() {
     expect(distanceMeters(r.points.last, bassins), lessThan(300));
     expect(sw.elapsedMilliseconds, lessThan(3000));
   });
+
+  test('same trip gives the same routes and times in every mode', () {
+    final roads = DemoRoads.parse(
+        jsonDecode(File('web/preview/roads.json').readAsStringSync()) as Map<String, dynamic>);
+    const gambetta = LatLon(44.8412, -0.5800), merignac = LatLon(44.8386, -0.6455);
+    List<String> sig(RouteMode m) => [
+          for (final r in roads.routes(gambetta, merignac, m, const RouteAvoid()))
+            '${r.lengthMeters.round()}/${r.travelTimeSeconds}'
+        ];
+    expect(sig(RouteMode.normal), sig(RouteMode.fast));
+    expect(sig(RouteMode.chill), sig(RouteMode.fast));
+    // About 6 km across town: realistic city time, not legal-speed time.
+    final fastest = roads
+        .routes(gambetta, merignac, RouteMode.fast, const RouteAvoid())
+        .map((r) => r.travelTimeSeconds)
+        .reduce((a, b) => a < b ? a : b);
+    expect(fastest, inInclusiveRange(14 * 60, 25 * 60));
+  });
 }

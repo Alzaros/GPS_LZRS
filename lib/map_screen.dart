@@ -14,14 +14,12 @@ import 'demo_roads.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'navigation.dart';
-import 'reports_screen.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
 import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
-import 'services/reports.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
@@ -44,8 +42,6 @@ class _MapScreenState extends State<MapScreen> {
   final _dangerZones = DangerZoneService();
   final _offlineAuto = OfflineAutoService();
   final _tollSaver = TollSaverService();
-  final _reportStore = ReportStore();
-  int _reportCount = 0;
 
   // Péage malin: suggested automatically on toll routes, the user accepts or
   // ignores it for this trip.
@@ -166,7 +162,6 @@ class _MapScreenState extends State<MapScreen> {
     final traffic = await _settings.trafficLayer();
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
-    final reports = await _reportStore.load();
     final recent = await _recentStore.load();
     if (!mounted) return;
     setState(() {
@@ -175,7 +170,6 @@ class _MapScreenState extends State<MapScreen> {
       _trafficLayer = traffic;
       _themeMode = themeMode;
       _favorites = favs;
-      _reportCount = reports.length;
       _recent = recent;
     });
     _searchFocus.addListener(() {
@@ -558,6 +552,7 @@ class _MapScreenState extends State<MapScreen> {
       _destination = place;
       _avoid = const RouteAvoid();
       _results = [];
+      _searchMessage = null;
       _searchCtrl.text = place.name;
     });
     await _computeRoute(fit: true);
@@ -904,93 +899,11 @@ class _MapScreenState extends State<MapScreen> {
     _map?.animateCamera(CameraUpdate.zoomTo(zoom), duration: const Duration(milliseconds: 800));
   }
 
-  // ---------------------------------------------------------------- Reports
-
-  String _modeName(RouteMode m) => modeDisplayName(m.name);
-
-  /// One tap while driving: logs where, when and on which route a problem
-  /// happened, to look at later from the settings.
-  Future<void> _reportProblem() async {
-    final pos = _position;
-    final messenger = ScaffoldMessenger.of(context);
-    if (pos == null) {
-      messenger.showSnackBar(SnackBar(
-        content: Text(tr('Position GPS pas encore disponible.', 'GPS position not available yet.')),
-      ));
-      return;
-    }
-    HapticFeedback.mediumImpact();
-    final route = _plan?.chosen;
-    final g = _guidance;
-    final report = ProblemReport(
-      time: DateTime.now(),
-      position: pos,
-      speedKmh: _speedKmh,
-      mode: _mode.name,
-      destination: _destination?.name,
-      destinationPosition: _destination?.position,
-      routeLengthMeters: route?.lengthMeters,
-      routeSeconds: route?.travelTimeSeconds,
-      alongMeters: g?.alongMeters,
-      nextInstruction: g?.next?.message,
-      route: route == null ? const [] : simplifyRoute(route.points),
-    );
-    final all = await _reportStore.add(report);
-    if (!mounted) return;
-    setState(() => _reportCount = all.length);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(SnackBar(
-      content: Text(tr('Problème signalé', 'Problem reported')),
-      duration: const Duration(seconds: 5),
-      action: SnackBarAction(
-        label: tr('Ajouter une note', 'Add a note'),
-        onPressed: () async {
-          final note = await askReportNote(context, '');
-          if (note == null || note.isEmpty) return;
-          final list = await _reportStore.load();
-          for (final r in list) {
-            if (r.time == report.time) r.note = note;
-          }
-          await _reportStore.save(list);
-        },
-      ),
-    ));
-  }
-
-  void _openReports() {
-    final theme = Theme.of(context);
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(
-          builder: (_) => Theme(
-            data: theme,
-            child: ReportsScreen(
-              store: _reportStore,
-              onShow: (p) => _map?.animateCamera(
-                CameraUpdate.newLatLngZoom(LatLng(p.lat, p.lon), 16),
-              ),
-            ),
-          ),
-        ))
-        .then((_) async {
-          final n = (await _reportStore.load()).length;
-          if (mounted) setState(() => _reportCount = n);
-        });
-  }
-
-  Widget _buildReportButton() {
-    return Positioned(
-      right: 16,
-      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24),
-      child: FloatingActionButton(
-        heroTag: 'report',
-        tooltip: tr('Signaler un problème', 'Report a problem'),
-        backgroundColor: const Color(0xFFFF9100),
-        foregroundColor: Colors.black,
-        onPressed: _reportProblem,
-        child: const Icon(Icons.report_problem_outlined),
-      ),
-    );
-  }
+  String _modeName(RouteMode m) => switch (m) {
+        RouteMode.fast => tr('Rapide', 'Fast'),
+        RouteMode.chill => 'Chill',
+        RouteMode.normal => 'Normal',
+      };
 
   /// Shown once the driver has moved the map while navigating: follows the
   /// car again, heading-up, with the speed-based zoom.
@@ -1397,20 +1310,6 @@ class _MapScreenState extends State<MapScreen> {
                     }
                   },
                 ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.report_problem_outlined),
-                  title: Text(tr('Signalements', 'Reports')),
-                  subtitle: Text(tr(
-                    '$_reportCount enregistré(s) · voir et exporter',
-                    '$_reportCount saved · view and export',
-                  )),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _openReports();
-                  },
-                ),
               ],
             ),
           );
@@ -1514,7 +1413,6 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
-            if (_navigating || (_speedKmh ?? 0) > 5) _buildReportButton(),
             if (_navigating && !_following) _buildRecenterButton(),
             if (_offlineStatus != null)
               Positioned(
@@ -2185,9 +2083,9 @@ class _MapScreenState extends State<MapScreen> {
   /// Up to 3 routes side by side (Waze-style): tap one to take it.
   Widget _buildRouteChoices(RoutePlan plan) {
     final options = plan.options;
-    final best = options
-        .map((o) => o.travelTimeSeconds)
-        .reduce((a, b) => a < b ? a : b);
+    // Exactly one card is "fastest", even when two are within a minute.
+    final fastest = options.reduce((a, b) => b.travelTimeSeconds < a.travelTimeSeconds ? b : a);
+    final best = fastest.travelTimeSeconds;
     final scheme = Theme.of(context).colorScheme;
     return Row(
       children: [
@@ -2221,15 +2119,17 @@ class _MapScreenState extends State<MapScreen> {
                       ),
                       Text(formatDistance(o.lengthMeters), style: const TextStyle(fontSize: 13)),
                       Text(
-                        extra < 60
+                        identical(o, fastest)
                             ? tr('le + rapide', 'fastest')
-                            : '+${formatDuration(extra)}',
-                        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                            : extra < 60
+                                ? tr('quasi pareil', 'about the same')
+                                : '+${formatDuration(extra)}',
+                        style: TextStyle(fontSize: 12, color: scheme.onSurface.withValues(alpha: 0.8)),
                       ),
                       if (motorway >= 5)
                         Text(
                           '$motorway % ${tr('autoroute', 'motorway')}',
-                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                          style: TextStyle(fontSize: 12, color: scheme.onSurface.withValues(alpha: 0.8)),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
