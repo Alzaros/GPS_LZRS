@@ -2118,21 +2118,21 @@ class _MapScreenState extends State<MapScreen> {
                         style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                       ),
                       Text(formatDistance(o.lengthMeters), style: const TextStyle(fontSize: 13)),
-                      Text(
+                      Opacity(opacity: 0.75, child: Text(
                         identical(o, fastest)
                             ? tr('le + rapide', 'fastest')
                             : extra < 60
                                 ? tr('quasi pareil', 'about the same')
                                 : '+${formatDuration(extra)}',
-                        style: TextStyle(fontSize: 12, color: scheme.onSurface.withValues(alpha: 0.8)),
-                      ),
+                        style: const TextStyle(fontSize: 12),
+                      )),
                       if (motorway >= 5)
-                        Text(
+                        Opacity(opacity: 0.75, child: Text(
                           '$motorway % ${tr('autoroute', 'motorway')}',
-                          style: TextStyle(fontSize: 12, color: scheme.onSurface.withValues(alpha: 0.8)),
+                          style: const TextStyle(fontSize: 12),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                        ),
+                        )),
                     ],
                   ),
                 ),
