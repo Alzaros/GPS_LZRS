@@ -67,7 +67,7 @@ void main() {
     // Run with --dart-define=TOMTOM_KEY=test; without it, only the missing-key error is checked.
     try {
       final plan = await service.plan(const LatLon(46, 0), const LatLon(46, 0.1),
-          smallRoads: true, maxDetourMinutes: 10);
+          mode: RouteMode.chill, maxDetourMinutes: 10);
       expect(plan.chosen.travelTimeSeconds, 3600 + 8 * 60);
       expect(plan.chosen.motorwayShare, lessThan(0.2));
       final g = GuidanceState.compute(const LatLon(46.0, 0.005), plan.chosen);

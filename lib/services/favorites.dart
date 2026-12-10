@@ -27,8 +27,9 @@ class FavoritesStore {
 class SettingsStore {
   Future<SharedPreferences> get _p => SharedPreferences.getInstance();
 
-  Future<bool> smallRoads() async => (await _p).getBool('small_roads') ?? true;
-  Future<void> setSmallRoads(bool v) async => (await _p).setBool('small_roads', v);
+  /// Last route mode used (see RouteMode), stored by name.
+  Future<String?> routeMode() async => (await _p).getString('route_mode');
+  Future<void> setRouteMode(String v) async => (await _p).setString('route_mode', v);
 
   Future<int> detourMinutes(int fallback) async => (await _p).getInt('detour_min') ?? fallback;
   Future<void> setDetourMinutes(int v) async => (await _p).setInt('detour_min', v);

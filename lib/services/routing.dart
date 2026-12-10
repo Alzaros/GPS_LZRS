@@ -83,33 +83,56 @@ class RoutePlan {
   int get extraSeconds => chosen.travelTimeSeconds - fastest.travelTimeSeconds;
 }
 
+/// Route mode picked before each trip.
+enum RouteMode {
+  /// Minimal travel time with live traffic, any road; TomTom alternatives are
+  /// compared and the route is recalculated every minute.
+  fast('Rapide'),
+
+  /// Balanced TomTom route (`routeType=eco`: time and fuel), live traffic.
+  normal('Normal'),
+
+  /// Small roads: least motorway within the accepted detour.
+  chill('Chill');
+
+  final String label;
+  const RouteMode(this.label);
+
+  static RouteMode fromName(String? name) =>
+      RouteMode.values.firstWhere((m) => m.name == name, orElse: () => RouteMode.normal);
+}
+
 class RoutingService {
   final http.Client _client;
   RoutingService([http.Client? client]) : _client = client ?? http.Client();
 
   /// Plans a route.
   ///
-  /// With [smallRoads] off: fastest route with live traffic.
-  /// With it on: several variants that avoid motorways and major roads are
-  /// computed, and the one with the least motorway is kept as long as it
-  /// costs at most [maxDetourMinutes] more than the fastest.
-  /// Travel times always use legal speeds, traffic included.
+  /// See [RouteMode]. In [RouteMode.chill], several variants that avoid
+  /// motorways and major roads are computed, and the one with the least
+  /// motorway is kept as long as it costs at most [maxDetourMinutes] more than
+  /// the fastest. Travel times always use legal speeds, traffic included.
   Future<RoutePlan> plan(
     LatLon from,
     LatLon to, {
-    required bool smallRoads,
+    required RouteMode mode,
     required int maxDetourMinutes,
   }) async {
-    final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest');
-    if (!smallRoads || maxDetourMinutes <= 0) return RoutePlan(fastest, fastest);
+    if (mode == RouteMode.normal) {
+      final normal = await _route(from, to, label: 'Normal', routeType: 'eco');
+      return RoutePlan(normal, normal);
+    }
+    final fastest = await _route(from, to,
+        label: 'Rapide', routeType: 'fastest', alternatives: mode == RouteMode.fast ? 2 : 0);
+    if (mode == RouteMode.fast || maxDetourMinutes <= 0) return RoutePlan(fastest, fastest);
 
     final candidates = <RouteResult>[fastest];
     final variants = await Future.wait([
-      _tryRoute(from, to, label: 'Petites routes', routeType: 'thrilling'),
+      _tryRoute(from, to, label: 'Chill', routeType: 'thrilling'),
       _tryRoute(from, to,
-          label: 'Sans autoroute', routeType: 'fastest', extraAvoid: ['motorways']),
+          label: 'Chill', routeType: 'fastest', extraAvoid: ['motorways']),
       _tryRoute(from, to,
-          label: 'Petites routes', routeType: 'thrilling', extraAvoid: ['motorways']),
+          label: 'Chill', routeType: 'thrilling', extraAvoid: ['motorways']),
     ]);
     candidates.addAll(variants.whereType<RouteResult>());
 
@@ -135,7 +158,10 @@ class RoutingService {
   }
 
   Future<RouteResult> _route(LatLon from, LatLon to,
-      {required String label, required String routeType, List<String> extraAvoid = const []}) async {
+      {required String label,
+      required String routeType,
+      List<String> extraAvoid = const [],
+      int alternatives = 0}) async {
     if (Config.tomtomKey.isEmpty) {
       throw RoutingException('Clé TomTom manquante dans ce build.');
     }
@@ -147,6 +173,7 @@ class RoutingService {
       'travelMode': ['car'],
       'avoid': avoid,
       'sectionType': ['motorway', 'traffic', 'toll', 'speedLimit'],
+      if (alternatives > 0) 'maxAlternatives': ['$alternatives'],
     };
 
     // 1) Classic Routing API: also returns guidance instructions.
@@ -173,10 +200,17 @@ class RoutingService {
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, label);
   }
 
+  /// Parses every returned route (main + alternatives) and keeps the one with
+  /// the shortest travel time, traffic included.
   RouteResult _parse(Map<String, dynamic> json, String label) {
     final routes = json['routes'] as List? ?? const [];
     if (routes.isEmpty) throw RoutingException('Aucun trajet trouvé.');
-    final route = routes.first as Map<String, dynamic>;
+    final parsed = [for (final r in routes) _parseRoute(r as Map<String, dynamic>, label)]
+      ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+    return parsed.first;
+  }
+
+  RouteResult _parseRoute(Map<String, dynamic> route, String label) {
     final summary = route['summary'] as Map<String, dynamic>;
 
     final points = <LatLon>[];

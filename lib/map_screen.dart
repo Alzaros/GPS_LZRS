@@ -45,7 +45,7 @@ class _MapScreenState extends State<MapScreen> {
   StreamSubscription<Position>? _positionSub;
 
   // Settings
-  bool _smallRoads = true;
+  RouteMode _mode = RouteMode.normal;
   int _detourMinutes = Config.defaultDetourMinutes;
   bool _trafficLayer = true;
 
@@ -92,14 +92,14 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   Future<void> _loadSettings() async {
-    final small = await _settings.smallRoads();
+    final mode = RouteMode.fromName(await _settings.routeMode());
     final detour = await _settings.detourMinutes(Config.defaultDetourMinutes);
     final traffic = await _settings.trafficLayer();
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     if (!mounted) return;
     setState(() {
-      _smallRoads = small;
+      _mode = mode;
       _detourMinutes = detour;
       _trafficLayer = traffic;
       _themeMode = themeMode;
@@ -229,7 +229,7 @@ class _MapScreenState extends State<MapScreen> {
     });
     try {
       final plan = await _routing.plan(from, to.position,
-          smallRoads: _smallRoads, maxDetourMinutes: _detourMinutes);
+          mode: _mode, maxDetourMinutes: _detourMinutes);
       if (!mounted) return;
       setState(() {
         _plan = plan;
@@ -263,7 +263,8 @@ class _MapScreenState extends State<MapScreen> {
     _drawRoute();
     WakelockPlus.enable(); // keep the screen on while driving
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingCompass);
-    _rerouteTimer = Timer.periodic(Config.rerouteEvery, (_) => _reroute());
+    final every = _mode == RouteMode.fast ? const Duration(minutes: 1) : Config.rerouteEvery;
+    _rerouteTimer = Timer.periodic(every, (_) => _reroute());
     _updateGuidance();
   }
 
@@ -455,16 +456,7 @@ class _MapScreenState extends State<MapScreen> {
             padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('Réglages', style: Theme.of(ctx).textTheme.titleLarge),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Mode petites routes'),
-                subtitle: const Text('Évite autoroutes et grands axes'),
-                value: _smallRoads,
-                onChanged: (v) {
-                  update(() => _smallRoads = v);
-                  _settings.setSmallRoads(v);
-                },
-              ),
+              const Text('Mode Chill (petites routes)'),
               Text('Détour max accepté : ${_detourMinutes == 0 ? 'aucun' : '+$_detourMinutes min'}'),
               Slider(
                 value: _detourMinutes.toDouble(),
@@ -472,7 +464,7 @@ class _MapScreenState extends State<MapScreen> {
                 max: 30,
                 divisions: 6,
                 label: '+$_detourMinutes min',
-                onChanged: _smallRoads ? (v) => update(() => _detourMinutes = v.round()) : null,
+                onChanged: (v) => update(() => _detourMinutes = v.round()),
                 onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
               ),
               const SizedBox(height: 8),
@@ -764,8 +756,28 @@ class _MapScreenState extends State<MapScreen> {
       Text('${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
           style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
       const SizedBox(height: 4),
+      const SizedBox(height: 8),
+      SizedBox(
+        width: double.infinity,
+        child: SegmentedButton<RouteMode>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: RouteMode.fast, label: Text('Rapide'), icon: Icon(Icons.bolt)),
+            ButtonSegment(value: RouteMode.normal, label: Text('Normal'), icon: Icon(Icons.directions_car)),
+            ButtonSegment(value: RouteMode.chill, label: Text('Chill'), icon: Icon(Icons.landscape)),
+          ],
+          selected: {_mode},
+          onSelectionChanged: _loading
+              ? null
+              : (v) {
+                  setState(() => _mode = v.first);
+                  _settings.setRouteMode(v.first.name);
+                  _computeRoute();
+                },
+        ),
+      ),
+      const SizedBox(height: 8),
       Wrap(spacing: 8, runSpacing: 4, children: [
-        Chip(label: Text(r.label), visualDensity: VisualDensity.compact),
         if (!identical(r, plan.fastest))
           Chip(label: Text(extra <= 60 ? 'aussi rapide' : '+${formatDuration(extra)} vs rapide'),
               visualDensity: VisualDensity.compact),

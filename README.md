@@ -6,8 +6,12 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 - **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark from 7 pm to 7 am), Light or Dark.
 - **Live traffic**: TomTom traffic flow overlay, toggle in settings.
-- **Small-roads mode**: computes the fastest route plus variants that avoid motorways (TomTom `routeType=thrilling`, `avoid=motorways`), then keeps the one with the least motorway that costs at most N extra minutes (slider, 0 to 30 min, default 10). Travel times always use legal speeds. Unpaved roads are always avoided.
-- **Guidance**: Waze-style top banner (arrow + distance), no voice. Automatic rerouting every 3 minutes for traffic and when leaving the route.
+- **Route modes**, picked on the route card before each trip (last choice remembered):
+  - **Rapide**: minimal travel time with live traffic, any road; TomTom alternatives compared, rerouting every minute.
+  - **Normal**: balanced TomTom route (`routeType=eco`) with live traffic.
+  - **Chill**: small roads. Computes the fastest route plus variants that avoid motorways (`routeType=thrilling`, `avoid=motorways`) and keeps the one with the least motorway that costs at most N extra minutes (slider in settings, 0 to 30 min, default 10).
+  - Travel times always use legal speeds. Unpaved roads are always avoided.
+- **Guidance**: Waze-style top banner (arrow + distance), no voice. Automatic rerouting (every minute in Rapide, every 3 minutes otherwise) for traffic and when leaving the route.
 - **Sound alerts**: jams, road works, closures reported on the route.
 - **Favourites**: a built-in "Maison" (home) shortcut plus your own; star a destination to save it, long-press a chip to delete it.
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
