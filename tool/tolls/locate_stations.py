@@ -13,6 +13,7 @@ Each station gets `lat`, `lon` and `match` ("exit_ref", "name" or "none").
 Run: python3 tool/tolls/locate_stations.py  (network access to Overpass needed)
 """
 import json
+import math
 import re
 import sys
 import time
@@ -106,6 +107,29 @@ def fetch_candidates() -> list:
     return overpass(q)
 
 
+def km(a: tuple, b: tuple) -> float:
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 12742 * math.asin(math.sqrt(h))
+
+
+def name_score(name: str, candidate: dict) -> float:
+    return max((similarity(name, label) for label in labels(candidate)), default=0.0)
+
+
+def pick_exit(st: dict, same_ref: list, prev):
+    """Exit numbers repeat across the motorways of one network (A10 exit 11
+    near Paris, A83 exit 11 at Niort): prefer a name match, then the
+    candidate closest to the previous station in road order."""
+    def score(c):
+        s = name_score(st["name"], c) * 2
+        lat, lon = center(c)
+        if prev and lat is not None:
+            s -= min(km(prev, (lat, lon)), 300) / 100
+        return s
+    return max(same_ref, key=score)
+
+
 def best_by_name(name: str, candidates: list):
     best, score = None, 0.0
     for c in candidates:
@@ -132,6 +156,7 @@ def main() -> None:
             net_junctions = []
             for m in motorways:
                 net_junctions += junctions_by_motorway.get(m.replace(" ", ""), [])
+            prev = None
             for st in net["stations"]:
                 st.pop("lat", None), st.pop("lon", None)
                 st["match"] = "none"
@@ -140,11 +165,8 @@ def main() -> None:
                 hit = None
                 if st.get("exit"):
                     same_ref = [j for j in net_junctions if j.get("tags", {}).get("ref") == st["exit"]]
-                    if len(same_ref) == 1:
-                        hit, how = same_ref[0], "exit_ref"
-                    elif same_ref:
-                        named, _ = best_by_name(st["name"], same_ref)
-                        hit, how = (named or same_ref[0]), "exit_ref"
+                    if same_ref:
+                        hit, how = pick_exit(st, same_ref, prev), "exit_ref"
                 if hit is None:
                     pool = net_junctions + everything if net_junctions else everything
                     hit, _ = best_by_name(st["name"], pool)
@@ -153,12 +175,19 @@ def main() -> None:
                     lat, lon = center(hit)
                     if lat is not None:
                         st["lat"], st["lon"], st["match"] = round(lat, 6), round(lon, 6), how
+                        # Flag suspicious jumps for manual review.
+                        if prev and km(prev, (lat, lon)) > 60 and name_score(st["name"], hit) < 0.8:
+                            st["match"] = how + "_check"
+                        prev = (lat, lon)
             matched = sum(1 for s in net["stations"] if s["match"] != "none")
+            to_check = [s["name"] for s in net["stations"] if s["match"].endswith("_check")]
             wanted = sum(1 for s in net["stations"] if s["kind"] not in ("boundary", "junction"))
             report.append(f"{file} {net['id']}: {matched}/{wanted} located")
             missing = [s["name"] for s in net["stations"] if s["match"] == "none" and s["kind"] not in ("boundary", "junction")]
             if missing:
                 report.append("  missing: " + ", ".join(missing))
+            if to_check:
+                report.append("  to check (far from previous station, weak name match): " + ", ".join(to_check))
         path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
     summary = "\n".join(report)
     print(summary)

@@ -65,7 +65,7 @@ Tariffs change every year on 1 February (ASF also updated its grid on
   (or the manual "Locate toll stations" workflow) matches exits by number on
   the network's motorways, other stations by name against motorway junctions
   and toll booths. Each station then has `lat`, `lon` and `match`
-  (`exit_ref`, `name` or `none`); see `LOCATE_REPORT.txt` for what is missing.
+  (`exit_ref`, `name`, `none`, or `..._check` when it needs a manual look); see `LOCATE_REPORT.txt` for what is missing.
 - The APRR CSV of February 2026 splits station names that contain a space;
   the script rebuilds them (see `repair_aprr_rows`).
 
