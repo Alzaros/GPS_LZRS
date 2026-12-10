@@ -1,0 +1,91 @@
+import 'dart:math' as math;
+
+class LatLon {
+  final double lat;
+  final double lon;
+  const LatLon(this.lat, this.lon);
+
+  Map<String, dynamic> toJson() => {'lat': lat, 'lon': lon};
+  factory LatLon.fromJson(Map<String, dynamic> j) =>
+      LatLon((j['lat'] as num).toDouble(), (j['lon'] as num).toDouble());
+
+  @override
+  String toString() => '$lat,$lon';
+}
+
+const _earthRadius = 6371000.0;
+
+double _rad(double d) => d * math.pi / 180;
+
+/// Distance in meters between two points (haversine).
+double distanceMeters(LatLon a, LatLon b) {
+  final dLat = _rad(b.lat - a.lat);
+  final dLon = _rad(b.lon - a.lon);
+  final h = math.pow(math.sin(dLat / 2), 2) +
+      math.cos(_rad(a.lat)) * math.cos(_rad(b.lat)) * math.pow(math.sin(dLon / 2), 2);
+  return 2 * _earthRadius * math.asin(math.sqrt(h));
+}
+
+/// Projection of a point onto a polyline: distance to the line and
+/// distance travelled from the start of the line to the projected point.
+class Projection {
+  final double distanceToLine;
+  final double alongMeters;
+  final int segmentIndex;
+  const Projection(this.distanceToLine, this.alongMeters, this.segmentIndex);
+}
+
+Projection projectOnPolyline(LatLon p, List<LatLon> line) {
+  if (line.length < 2) {
+    return Projection(line.isEmpty ? double.infinity : distanceMeters(p, line.first), 0, 0);
+  }
+  // Local equirectangular projection: precise enough at segment scale.
+  final cosLat = math.cos(_rad(p.lat));
+  double x(LatLon q) => _rad(q.lon) * cosLat * _earthRadius;
+  double y(LatLon q) => _rad(q.lat) * _earthRadius;
+
+  var best = double.infinity;
+  var bestAlong = 0.0;
+  var bestIdx = 0;
+  var cumulated = 0.0;
+  final px = x(p), py = y(p);
+  for (var i = 0; i < line.length - 1; i++) {
+    final ax = x(line[i]), ay = y(line[i]);
+    final bx = x(line[i + 1]), by = y(line[i + 1]);
+    final dx = bx - ax, dy = by - ay;
+    final len2 = dx * dx + dy * dy;
+    var t = len2 == 0 ? 0.0 : ((px - ax) * dx + (py - ay) * dy) / len2;
+    t = t.clamp(0.0, 1.0);
+    final cx = ax + t * dx, cy = ay + t * dy;
+    final d = math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+    final segLen = math.sqrt(len2);
+    if (d < best) {
+      best = d;
+      bestAlong = cumulated + t * segLen;
+      bestIdx = i;
+    }
+    cumulated += segLen;
+  }
+  return Projection(best, bestAlong, bestIdx);
+}
+
+/// Cumulative distances along the polyline (same length as [line]).
+List<double> cumulativeDistances(List<LatLon> line) {
+  final out = <double>[0];
+  for (var i = 1; i < line.length; i++) {
+    out.add(out.last + distanceMeters(line[i - 1], line[i]));
+  }
+  return out;
+}
+
+String formatDistance(double meters) {
+  if (meters < 1000) return '${(meters / 10).round() * 10} m';
+  if (meters < 10000) return '${(meters / 1000).toStringAsFixed(1).replaceAll('.', ',')} km';
+  return '${(meters / 1000).round()} km';
+}
+
+String formatDuration(int seconds) {
+  final m = (seconds / 60).round();
+  if (m < 60) return '$m min';
+  return '${m ~/ 60} h ${(m % 60).toString().padLeft(2, '0')}';
+}

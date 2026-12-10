@@ -1,0 +1,65 @@
+name: iOS build (unsigned .ipa for AltStore)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test --dart-define=TOMTOM_KEY=test
+
+      - name: Check TomTom key
+        env:
+          TOMTOM_KEY: ${{ secrets.TOMTOM_KEY }}
+        run: |
+          if [ -z "$TOMTOM_KEY" ]; then
+            echo "::error::Missing TOMTOM_KEY repository secret"
+            exit 1
+          fi
+
+      - name: Build iOS (no codesign)
+        env:
+          TOMTOM_KEY: ${{ secrets.TOMTOM_KEY }}
+        run: flutter build ios --release --no-codesign --dart-define=TOMTOM_KEY="$TOMTOM_KEY"
+
+      - name: Package .ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qr GPS_LZRS.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPS_LZRS-ipa
+          path: GPS_LZRS.ipa
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          body: "Unsigned build of ${{ github.sha }}. Install with AltStore."
+          prerelease: true
+          make_latest: true
+          files: GPS_LZRS.ipa

@@ -1,0 +1,627 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:maplibre_gl/maplibre_gl.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+
+import 'config.dart';
+import 'geo.dart';
+import 'navigation.dart';
+import 'services/favorites.dart';
+import 'services/geocoding.dart';
+import 'services/routing.dart';
+
+class MapScreen extends StatefulWidget {
+  const MapScreen({super.key});
+
+  @override
+  State<MapScreen> createState() => _MapScreenState();
+}
+
+class _MapScreenState extends State<MapScreen> {
+  final _routing = RoutingService();
+  final _geocoding = GeocodingService();
+  final _favoritesStore = FavoritesStore();
+  final _settings = SettingsStore();
+  final _searchCtrl = TextEditingController();
+
+  MapLibreMapController? _map;
+  bool _styleReady = false;
+  late bool _night = Config.isNight(DateTime.now());
+  Timer? _nightTimer;
+
+  LatLon? _position;
+  StreamSubscription<Position>? _positionSub;
+
+  // Settings
+  bool _smallRoads = true;
+  int _detourMinutes = Config.defaultDetourMinutes;
+  bool _trafficLayer = true;
+
+  // Search and favourites
+  List<Place> _results = [];
+  List<Place> _favorites = [];
+  Timer? _debounce;
+
+  // Route
+  Place? _destination;
+  RoutePlan? _plan;
+  bool _loading = false;
+  String? _error;
+
+  // Navigation
+  bool _navigating = false;
+  GuidanceState? _guidance;
+  Timer? _rerouteTimer;
+  int _offRouteCount = 0;
+  bool _rerouting = false;
+  final Set<int> _alerted = {};
+  String? _alertText;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSettings();
+    _startLocation();
+    // Automatic day/night switch.
+    _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      final n = Config.isNight(DateTime.now());
+      if (n != _night) setState(() => _night = n);
+    });
+  }
+
+  @override
+  void dispose() {
+    _positionSub?.cancel();
+    _rerouteTimer?.cancel();
+    _nightTimer?.cancel();
+    _debounce?.cancel();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSettings() async {
+    final small = await _settings.smallRoads();
+    final detour = await _settings.detourMinutes(Config.defaultDetourMinutes);
+    final traffic = await _settings.trafficLayer();
+    final favs = await _favoritesStore.load();
+    if (!mounted) return;
+    setState(() {
+      _smallRoads = small;
+      _detourMinutes = detour;
+      _trafficLayer = traffic;
+      _favorites = favs;
+    });
+  }
+
+  // ---------------------------------------------------------------- Position
+
+  Future<void> _startLocation() async {
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) perm = await Geolocator.requestPermission();
+    if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) {
+      setState(() => _error = 'Autorise la localisation dans Réglages pour utiliser le GPS.');
+      return;
+    }
+    _positionSub = Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(accuracy: LocationAccuracy.bestForNavigation, distanceFilter: 5),
+    ).listen(_onPosition);
+  }
+
+  void _onPosition(Position p) {
+    final first = _position == null;
+    _position = LatLon(p.latitude, p.longitude);
+    if (first && !_navigating) {
+      _map?.moveCamera(CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13));
+    }
+    if (_navigating) _updateGuidance();
+  }
+
+  // ---------------------------------------------------------------- Map
+
+  Future<void> _onStyleLoaded() async {
+    final map = _map;
+    if (map == null) return;
+    _styleReady = true;
+    await map.addSource(
+      'traffic',
+      RasterSourceProperties(tiles: [Config.trafficTiles(_night)], tileSize: 256,
+          attribution: '© TomTom'),
+    );
+    await map.addRasterLayer('traffic', 'traffic-layer', const RasterLayerProperties(rasterOpacity: 0.85));
+    await map.setLayerVisibility('traffic-layer', _trafficLayer);
+
+    await map.addGeoJsonSource('route-alt', _lineGeoJson(null));
+    await map.addLineLayer('route-alt', 'route-alt-layer', const LineLayerProperties(
+      lineColor: '#9AA0A6', lineWidth: 5, lineOpacity: 0.8, lineCap: 'round', lineJoin: 'round'));
+    await map.addGeoJsonSource('route', _lineGeoJson(null));
+    await map.addLineLayer('route', 'route-casing', const LineLayerProperties(
+      lineColor: '#0B57D0', lineWidth: 10, lineCap: 'round', lineJoin: 'round'));
+    await map.addLineLayer('route', 'route-layer', const LineLayerProperties(
+      lineColor: '#33CCFF', lineWidth: 6, lineCap: 'round', lineJoin: 'round'));
+    await _drawRoute();
+  }
+
+  Map<String, dynamic> _lineGeoJson(RouteResult? r) => {
+        'type': 'FeatureCollection',
+        'features': [
+          if (r != null)
+            {
+              'type': 'Feature',
+              'properties': <String, dynamic>{},
+              'geometry': {
+                'type': 'LineString',
+                'coordinates': [for (final p in r.points) [p.lon, p.lat]],
+              },
+            },
+        ],
+      };
+
+  Future<void> _drawRoute() async {
+    final map = _map;
+    if (map == null || !_styleReady) return;
+    final plan = _plan;
+    final showAlt = plan != null && !_navigating && !identical(plan.chosen, plan.fastest);
+    await map.setGeoJsonSource('route-alt', _lineGeoJson(showAlt ? plan.fastest : null));
+    await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
+  }
+
+  Future<void> _fitRoute(RouteResult r) async {
+    var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0;
+    for (final p in r.points) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+    await _map?.animateCamera(CameraUpdate.newLatLngBounds(
+      LatLngBounds(southwest: LatLng(minLat, minLon), northeast: LatLng(maxLat, maxLon)),
+      left: 40, right: 40, top: 160, bottom: 300,
+    ));
+  }
+
+  // ---------------------------------------------------------------- Search
+
+  void _onSearchChanged(String q) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 350), () async {
+      final res = await _geocoding.search(q, near: _position);
+      if (mounted && _searchCtrl.text == q) setState(() => _results = res);
+    });
+  }
+
+  Future<void> _selectDestination(Place place) async {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _destination = place;
+      _results = [];
+      _searchCtrl.text = place.name;
+    });
+    await _computeRoute(fit: true);
+  }
+
+  Future<void> _computeRoute({bool fit = false}) async {
+    final from = _position;
+    final to = _destination;
+    if (to == null) return;
+    if (from == null) {
+      setState(() => _error = 'Position GPS pas encore disponible.');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final plan = await _routing.plan(from, to.position,
+          smallRoads: _smallRoads, maxDetourMinutes: _detourMinutes);
+      if (!mounted) return;
+      setState(() {
+        _plan = plan;
+        _alerted.clear();
+      });
+      await _drawRoute();
+      if (fit) await _fitRoute(plan.chosen);
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  void _clearRoute() {
+    setState(() {
+      _destination = null;
+      _plan = null;
+      _searchCtrl.clear();
+    });
+    _drawRoute();
+  }
+
+  // ---------------------------------------------------------------- Navigation
+
+  void _startNavigation() {
+    setState(() {
+      _navigating = true;
+      _offRouteCount = 0;
+    });
+    _drawRoute();
+    WakelockPlus.enable(); // keep the screen on while driving
+    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingCompass);
+    _rerouteTimer = Timer.periodic(Config.rerouteEvery, (_) => _reroute());
+    _updateGuidance();
+  }
+
+  void _stopNavigation() {
+    _rerouteTimer?.cancel();
+    WakelockPlus.disable();
+    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
+    setState(() {
+      _navigating = false;
+      _guidance = null;
+      _alertText = null;
+    });
+    _drawRoute();
+  }
+
+  /// Automatic recalculation: traffic changes or leaving the route.
+  Future<void> _reroute() async {
+    if (_rerouting || !_navigating) return;
+    _rerouting = true;
+    try {
+      await _computeRoute();
+    } finally {
+      _rerouting = false;
+      _offRouteCount = 0;
+    }
+  }
+
+  void _updateGuidance() {
+    final pos = _position;
+    final route = _plan?.chosen;
+    if (pos == null || route == null) return;
+    final g = GuidanceState.compute(pos, route);
+    setState(() => _guidance = g);
+
+    if (g.remainingMeters < 30) {
+      _beep();
+      _stopNavigation();
+      return;
+    }
+    if (g.distanceToRoute > Config.offRouteMeters) {
+      if (++_offRouteCount >= 3) _reroute();
+    } else {
+      _offRouteCount = 0;
+    }
+    _checkAlerts(g, route);
+  }
+
+  /// Sound alert when approaching a reported slowdown on the route.
+  void _checkAlerts(GuidanceState g, RouteResult route) {
+    for (var i = 0; i < route.traffic.length; i++) {
+      final t = route.traffic[i];
+      final ahead = t.startMeters - g.alongMeters;
+      if (ahead > 0 && ahead < 1500 && !_alerted.contains(i)) {
+        _alerted.add(i);
+        _beep();
+        final delay = t.delaySeconds > 60 ? ' (+${formatDuration(t.delaySeconds)})' : '';
+        setState(() => _alertText = '${trafficLabel(t.kind)} dans ${formatDistance(ahead)}$delay');
+        Timer(const Duration(seconds: 12), () {
+          if (mounted) setState(() => _alertText = null);
+        });
+      }
+    }
+  }
+
+  void _beep() {
+    SystemSound.play(SystemSoundType.alert);
+    HapticFeedback.heavyImpact();
+  }
+
+  // ---------------------------------------------------------------- Favourites
+
+  Future<void> _addFavorite(Place place) async {
+    final ctrl = TextEditingController(text: place.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Ajouter aux favoris'),
+        content: TextField(controller: ctrl, autofocus: true,
+            decoration: const InputDecoration(hintText: 'Maison, Boulot…')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Annuler')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('Enregistrer')),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty) return;
+    setState(() => _favorites = [..._favorites, Place(name, place.subtitle, place.position)]);
+    await _favoritesStore.save(_favorites);
+  }
+
+  Future<void> _removeFavorite(Place fav) async {
+    setState(() => _favorites = _favorites.where((f) => f != fav).toList());
+    await _favoritesStore.save(_favorites);
+  }
+
+  // ---------------------------------------------------------------- Settings
+
+  void _openSettings() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          void update(VoidCallback f) {
+            setState(f);
+            setSheet(() {});
+          }
+
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Réglages', style: Theme.of(ctx).textTheme.titleLarge),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Mode petites routes'),
+                subtitle: const Text('Évite autoroutes et grands axes'),
+                value: _smallRoads,
+                onChanged: (v) {
+                  update(() => _smallRoads = v);
+                  _settings.setSmallRoads(v);
+                },
+              ),
+              Text('Détour max accepté : ${_detourMinutes == 0 ? 'aucun' : '+$_detourMinutes min'}'),
+              Slider(
+                value: _detourMinutes.toDouble(),
+                min: 0,
+                max: 30,
+                divisions: 6,
+                label: '+$_detourMinutes min',
+                onChanged: _smallRoads ? (v) => update(() => _detourMinutes = v.round()) : null,
+                onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Trafic en temps réel sur la carte'),
+                value: _trafficLayer,
+                onChanged: (v) {
+                  update(() => _trafficLayer = v);
+                  _settings.setTrafficLayer(v);
+                  if (_styleReady) _map?.setLayerVisibility('traffic-layer', v);
+                },
+              ),
+            ]),
+          );
+        },
+      ),
+    ).whenComplete(() {
+      if (_destination != null && !_navigating) _computeRoute();
+    });
+  }
+
+  // ---------------------------------------------------------------- UI
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = _night ? ThemeData.dark(useMaterial3: true) : ThemeData.light(useMaterial3: true);
+    return Theme(
+      data: theme,
+      child: Scaffold(
+        resizeToAvoidBottomInset: false,
+        body: Stack(children: [
+          MapLibreMap(
+            key: ValueKey(_night), // reload the style when switching day/night
+            styleString: _night ? Config.styleNight : Config.styleDay,
+            initialCameraPosition: const CameraPosition(target: LatLng(46.32, -0.46), zoom: 8),
+            myLocationEnabled: true,
+            myLocationRenderMode: MyLocationRenderMode.compass,
+            trackCameraPosition: false,
+            onMapCreated: (c) {
+              _map = c;
+              _styleReady = false;
+            },
+            onStyleLoadedCallback: _onStyleLoaded,
+            onMapLongClick: (_, latLng) => _selectDestination(
+                Place('Point sur la carte', '', LatLon(latLng.latitude, latLng.longitude))),
+          ),
+          SafeArea(child: _navigating ? _buildNavigationTop() : _buildSearchTop()),
+          if (_alertText != null) _buildAlert(),
+          Align(alignment: Alignment.bottomCenter, child: SafeArea(child: _buildBottom())),
+        ]),
+      ),
+    );
+  }
+
+  Widget _buildSearchTop() {
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Material(
+          elevation: 4,
+          borderRadius: BorderRadius.circular(28),
+          child: Row(children: [
+            const SizedBox(width: 16),
+            const Icon(Icons.search),
+            Expanded(
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: _onSearchChanged,
+                decoration: const InputDecoration(
+                    hintText: 'Où va-t-on ?', border: InputBorder.none,
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 16)),
+              ),
+            ),
+            if (_destination != null)
+              IconButton(icon: const Icon(Icons.close), onPressed: _clearRoute),
+            IconButton(icon: const Icon(Icons.tune), onPressed: _openSettings),
+          ]),
+        ),
+        if (_results.isNotEmpty)
+          Card(
+            margin: const EdgeInsets.only(top: 8),
+            child: Column(children: [
+              for (final r in _results)
+                ListTile(
+                  leading: const Icon(Icons.place_outlined),
+                  title: Text(r.name),
+                  subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
+                  onTap: () => _selectDestination(r),
+                ),
+            ]),
+          )
+        else if (_destination == null && _favorites.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Wrap(spacing: 8, children: [
+              for (final f in _favorites)
+                GestureDetector(
+                  onLongPress: () => _removeFavorite(f),
+                  child: ActionChip(
+                    avatar: const Icon(Icons.star, size: 18),
+                    label: Text(f.name),
+                    onPressed: () => _selectDestination(f),
+                  ),
+                ),
+            ]),
+          ),
+      ]),
+    );
+  }
+
+  Widget _buildNavigationTop() {
+    final g = _guidance;
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Material(
+        color: const Color(0xFF1E88E5),
+        borderRadius: BorderRadius.circular(16),
+        elevation: 6,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(children: [
+            Icon(maneuverIcon(g?.next?.maneuver), color: Colors.white, size: 56),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(g == null ? '…' : formatDistance(g.distanceToNext.clamp(0, double.infinity).toDouble()),
+                    style: const TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.bold)),
+                if (g?.next?.message.isNotEmpty ?? false)
+                  Text(g!.next!.message, maxLines: 2, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white, fontSize: 16)),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAlert() {
+    return Positioned(
+      top: MediaQuery.of(context).padding.top + 130,
+      left: 24,
+      right: 24,
+      child: Material(
+        color: const Color(0xFFE53935),
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(children: [
+            const Icon(Icons.warning_amber_rounded, color: Colors.white),
+            const SizedBox(width: 8),
+            Expanded(child: Text(_alertText!, style: const TextStyle(color: Colors.white, fontSize: 16))),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottom() {
+    if (_error != null) {
+      return _sheet(Row(children: [
+        const Icon(Icons.error_outline),
+        const SizedBox(width: 8),
+        Expanded(child: Text(_error!)),
+        IconButton(icon: const Icon(Icons.close), onPressed: () => setState(() => _error = null)),
+      ]));
+    }
+    if (_loading && _plan == null) {
+      return _sheet(const Row(children: [
+        SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+        SizedBox(width: 12),
+        Text('Calcul du trajet…'),
+      ]));
+    }
+    final plan = _plan;
+    if (plan == null) return const SizedBox.shrink();
+    final r = plan.chosen;
+
+    if (_navigating) {
+      final remaining = _guidance?.remainingMeters ?? r.lengthMeters;
+      final ratio = r.lengthMeters == 0 ? 0 : remaining / r.lengthMeters;
+      final secs = (r.travelTimeSeconds * ratio).round();
+      final eta = DateTime.now().add(Duration(seconds: secs));
+      return _sheet(Row(children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Arrivée ${eta.hour}h${eta.minute.toString().padLeft(2, '0')}',
+                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+            Text('${formatDuration(secs)} · ${formatDistance(remaining)}'),
+          ]),
+        ),
+        if (_loading) const Padding(
+          padding: EdgeInsets.only(right: 12),
+          child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
+        FilledButton.tonal(onPressed: _stopNavigation, child: const Text('Arrêter')),
+      ]));
+    }
+
+    final extra = plan.extraSeconds;
+    final dest = _destination;
+    return _sheet(Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+      Row(children: [
+        Expanded(
+          child: Text(dest?.name ?? '', maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+        ),
+        if (dest != null && !_favorites.any((f) => f.position.toString() == dest.position.toString()))
+          IconButton(icon: const Icon(Icons.star_border), tooltip: 'Ajouter aux favoris',
+              onPressed: () => _addFavorite(dest)),
+      ]),
+      const SizedBox(height: 4),
+      Text('${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
+          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 4),
+      Wrap(spacing: 8, runSpacing: 4, children: [
+        Chip(label: Text(r.label), visualDensity: VisualDensity.compact),
+        if (!identical(r, plan.fastest))
+          Chip(label: Text(extra <= 60 ? 'aussi rapide' : '+${formatDuration(extra)} vs rapide'),
+              visualDensity: VisualDensity.compact),
+        Chip(label: Text('${(r.motorwayShare * 100).round()} % autoroute'), visualDensity: VisualDensity.compact),
+        if (r.trafficDelaySeconds > 60)
+          Chip(label: Text('trafic +${formatDuration(r.trafficDelaySeconds)}'), visualDensity: VisualDensity.compact),
+        if (r.hasToll) const Chip(label: Text('péage'), visualDensity: VisualDensity.compact),
+      ]),
+      const SizedBox(height: 12),
+      SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+          onPressed: _loading ? null : _startNavigation,
+          icon: const Icon(Icons.navigation),
+          label: const Text('Démarrer'),
+        ),
+      ),
+    ]));
+  }
+
+  Widget _sheet(Widget child) => Padding(
+        padding: const EdgeInsets.all(12),
+        child: Material(
+          elevation: 8,
+          borderRadius: BorderRadius.circular(20),
+          child: Padding(padding: const EdgeInsets.all(16), child: child),
+        ),
+      );
+}

@@ -1,0 +1,219 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../config.dart';
+import '../geo.dart';
+
+/// A guidance instruction (for the arrow + distance banner).
+class Maneuver {
+  final double offsetMeters;
+  final String maneuver; // e.g. TURN_LEFT, ROUNDABOUT_RIGHT, KEEP_LEFT
+  final String message;
+  const Maneuver(this.offsetMeters, this.maneuver, this.message);
+}
+
+/// A slowed-down stretch (jam, accident, road works) along the route.
+class TrafficSection {
+  final double startMeters;
+  final int delaySeconds;
+  final String kind; // JAM, ROAD_WORK, ACCIDENT, ROAD_CLOSURE
+  const TrafficSection(this.startMeters, this.delaySeconds, this.kind);
+}
+
+class RouteResult {
+  final String label;
+  final List<LatLon> points;
+  final List<double> cumulated;
+  final int travelTimeSeconds;
+  final int trafficDelaySeconds;
+  final double lengthMeters;
+  final double motorwayMeters;
+  final bool hasToll;
+  final List<Maneuver> maneuvers;
+  final List<TrafficSection> traffic;
+
+  RouteResult({
+    required this.label,
+    required this.points,
+    required this.travelTimeSeconds,
+    required this.trafficDelaySeconds,
+    required this.lengthMeters,
+    required this.motorwayMeters,
+    required this.hasToll,
+    required this.maneuvers,
+    required this.traffic,
+  }) : cumulated = cumulativeDistances(points);
+
+  double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
+}
+
+class RoutingException implements Exception {
+  final String message;
+  RoutingException(this.message);
+  @override
+  String toString() => message;
+}
+
+/// Result of the small-roads choice: the chosen route plus the fastest one
+/// for comparison.
+class RoutePlan {
+  final RouteResult chosen;
+  final RouteResult fastest;
+  const RoutePlan(this.chosen, this.fastest);
+
+  int get extraSeconds => chosen.travelTimeSeconds - fastest.travelTimeSeconds;
+}
+
+class RoutingService {
+  final http.Client _client;
+  RoutingService([http.Client? client]) : _client = client ?? http.Client();
+
+  /// Plans a route.
+  ///
+  /// With [smallRoads] off: fastest route with live traffic.
+  /// With it on: several variants that avoid motorways and major roads are
+  /// computed, and the one with the least motorway is kept as long as it
+  /// costs at most [maxDetourMinutes] more than the fastest.
+  /// Travel times always use legal speeds, traffic included.
+  Future<RoutePlan> plan(
+    LatLon from,
+    LatLon to, {
+    required bool smallRoads,
+    required int maxDetourMinutes,
+  }) async {
+    final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest');
+    if (!smallRoads || maxDetourMinutes <= 0) return RoutePlan(fastest, fastest);
+
+    final candidates = <RouteResult>[fastest];
+    final variants = await Future.wait([
+      _tryRoute(from, to, label: 'Petites routes', routeType: 'thrilling'),
+      _tryRoute(from, to,
+          label: 'Sans autoroute', routeType: 'fastest', extraAvoid: ['motorways']),
+      _tryRoute(from, to,
+          label: 'Petites routes', routeType: 'thrilling', extraAvoid: ['motorways']),
+    ]);
+    candidates.addAll(variants.whereType<RouteResult>());
+
+    final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
+    final ok = candidates.where((r) => r.travelTimeSeconds <= limit).toList()
+      ..sort((a, b) {
+        // Least motorway first (in 5% buckets), then shortest travel time.
+        final sa = (a.motorwayShare * 20).round();
+        final sb = (b.motorwayShare * 20).round();
+        if (sa != sb) return sa.compareTo(sb);
+        return a.travelTimeSeconds.compareTo(b.travelTimeSeconds);
+      });
+    return RoutePlan(ok.first, fastest);
+  }
+
+  Future<RouteResult?> _tryRoute(LatLon from, LatLon to,
+      {required String label, required String routeType, List<String> extraAvoid = const []}) async {
+    try {
+      return await _route(from, to, label: label, routeType: routeType, extraAvoid: extraAvoid);
+    } catch (_) {
+      return null; // e.g. route > 900 km in thrilling mode
+    }
+  }
+
+  Future<RouteResult> _route(LatLon from, LatLon to,
+      {required String label, required String routeType, List<String> extraAvoid = const []}) async {
+    if (Config.tomtomKey.isEmpty) {
+      throw RoutingException('Clé TomTom manquante dans ce build.');
+    }
+    final locations = '${from.lat},${from.lon}:${to.lat},${to.lon}';
+    final avoid = ['unpavedRoads', ...extraAvoid];
+    final common = <String, List<String>>{
+      'key': [Config.tomtomKey],
+      'routeType': [routeType],
+      'travelMode': ['car'],
+      'avoid': avoid,
+      'sectionType': ['motorway', 'traffic', 'toll'],
+    };
+
+    // 1) Classic Routing API: also returns guidance instructions.
+    final classic = Uri.https('api.tomtom.com', '/routing/1/calculateRoute/$locations/json', {
+      ...common,
+      'traffic': ['true'],
+      'instructionsType': ['text'],
+      'language': ['fr-FR'],
+    });
+    var res = await _client.get(classic);
+
+    // 2) Fall back to the Orbis API if the key only has access to it.
+    if (res.statusCode == 403 || res.statusCode == 404) {
+      final orbis = Uri.https('api.tomtom.com', '/maps/orbis/routing/calculateRoute/$locations/json', {
+        ...common,
+        'apiVersion': ['2'],
+        'traffic': ['live'],
+      });
+      res = await _client.get(orbis);
+    }
+    if (res.statusCode != 200) {
+      throw RoutingException('Calcul impossible (${res.statusCode}).');
+    }
+    return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, label);
+  }
+
+  RouteResult _parse(Map<String, dynamic> json, String label) {
+    final routes = json['routes'] as List? ?? const [];
+    if (routes.isEmpty) throw RoutingException('Aucun trajet trouvé.');
+    final route = routes.first as Map<String, dynamic>;
+    final summary = route['summary'] as Map<String, dynamic>;
+
+    final points = <LatLon>[];
+    for (final leg in route['legs'] as List) {
+      for (final p in (leg as Map)['points'] as List) {
+        points.add(LatLon((p['latitude'] as num).toDouble(), (p['longitude'] as num).toDouble()));
+      }
+    }
+    final cumulated = cumulativeDistances(points);
+    double at(int i) => cumulated[i.clamp(0, cumulated.length - 1)];
+
+    var motorway = 0.0;
+    var hasToll = false;
+    final traffic = <TrafficSection>[];
+    for (final s in (route['sections'] as List? ?? const [])) {
+      final m = s as Map<String, dynamic>;
+      final type = (m['sectionType'] as String? ?? '').toUpperCase();
+      final start = (m['startPointIndex'] as num?)?.toInt() ?? 0;
+      final end = (m['endPointIndex'] as num?)?.toInt() ?? start;
+      switch (type) {
+        case 'MOTORWAY':
+          motorway += at(end) - at(start);
+        case 'TOLL_ROAD':
+        case 'TOLL':
+          hasToll = true;
+        case 'TRAFFIC':
+          traffic.add(TrafficSection(
+            at(start),
+            (m['delayInSeconds'] as num?)?.toInt() ?? 0,
+            (m['simpleCategory'] as String? ?? 'JAM').toUpperCase(),
+          ));
+      }
+    }
+
+    final maneuvers = <Maneuver>[];
+    final guidance = route['guidance'] as Map<String, dynamic>?;
+    for (final i in (guidance?['instructions'] as List? ?? const [])) {
+      final m = i as Map<String, dynamic>;
+      maneuvers.add(Maneuver(
+        (m['routeOffsetInMeters'] as num?)?.toDouble() ?? 0,
+        (m['maneuver'] as String? ?? '').toUpperCase(),
+        m['message'] as String? ?? '',
+      ));
+    }
+
+    return RouteResult(
+      label: label,
+      points: points,
+      travelTimeSeconds: (summary['travelTimeInSeconds'] as num).toInt(),
+      trafficDelaySeconds: (summary['trafficDelayInSeconds'] as num?)?.toInt() ?? 0,
+      lengthMeters: (summary['lengthInMeters'] as num).toDouble(),
+      motorwayMeters: motorway,
+      hasToll: hasToll,
+      maneuvers: maneuvers,
+      traffic: traffic,
+    );
+  }
+}

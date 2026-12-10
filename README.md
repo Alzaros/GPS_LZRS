@@ -1,0 +1,42 @@
+# GPS_LZRS
+
+Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, shows live traffic, and stays simple.
+
+## Features (prototype)
+
+- **Map**: OpenFreeMap styles (OpenStreetMap data), automatic dark theme from 7 pm to 7 am.
+- **Live traffic**: TomTom traffic flow overlay, toggle in settings.
+- **Small-roads mode**: computes the fastest route plus variants that avoid motorways (TomTom `routeType=thrilling`, `avoid=motorways`), then keeps the one with the least motorway that costs at most N extra minutes (slider, 0 to 30 min, default 10). Travel times always use legal speeds. Unpaved roads are always avoided.
+- **Guidance**: Waze-style top banner (arrow + distance), no voice. Automatic rerouting every 3 minutes for traffic and when leaving the route.
+- **Sound alerts**: jams, road works, closures reported on the route.
+- **Favourites**: star a destination; long-press a favourite chip to delete it.
+- **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point.
+
+## Planned
+
+- Toll saver option: suggest up to 3 exit/re-entry points when it saves at least 2 EUR (APRR/AREA open data first, then Vinci and Sanef).
+- Legal "danger zone" alerts from the official speed camera list (data.gouv.fr), never exact positions.
+- Self-hosted routing (GraphHopper or Valhalla) with a custom profile.
+- CarPlay (requires a paid Apple developer account and an Apple entitlement).
+
+## Setup
+
+1. Create a free TomTom key at developer.tomtom.com.
+2. Add it as the `TOMTOM_KEY` repository secret (Settings > Secrets and variables > Actions).
+3. Every push to `main` builds an unsigned `GPS_LZRS.ipa` on a macOS runner and publishes it in **Releases**.
+
+## Install on iPhone (AltStore)
+
+1. Open the latest release on your iPhone and download `GPS_LZRS.ipa`.
+2. Share it to AltStore (or open AltStore > My Apps > + and pick the file).
+3. With a free Apple ID, AltStore refreshes the app every 7 days.
+
+## Development
+
+```sh
+flutter pub get
+flutter test --dart-define=TOMTOM_KEY=test
+flutter run --dart-define=TOMTOM_KEY=<your key>
+```
+
+Data: © OpenStreetMap contributors, © TomTom.
