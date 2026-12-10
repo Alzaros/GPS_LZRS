@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:math' show Point;
+import 'dart:math' as math;
 
 import 'package:audioplayers/audioplayers.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -11,6 +10,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'config.dart';
 import 'demo.dart';
+import 'demo_roads.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'navigation.dart';
@@ -295,7 +295,9 @@ class _MapScreenState extends State<MapScreen> {
     if (map == null) return;
     _styleReady = true;
     if (Demo.enabled) {
-      // No traffic tiles in the preview (no key, no network).
+      // No traffic tiles in the preview (no key, no network): the Bordeaux
+      // streets shipped with the page instead.
+      await _addDemoStreets(map);
       await _addRouteLayers(map);
       return;
     }
@@ -315,6 +317,35 @@ class _MapScreenState extends State<MapScreen> {
     await map.setLayerVisibility('traffic-layer', _trafficLayer);
 
     await _addRouteLayers(map);
+  }
+
+  Future<void> _addDemoStreets(MapLibreMapController map) async {
+    final streets = await DemoRoads.load();
+    if (streets == null || !mounted) return;
+    final n = _night;
+    await map.addGeoJsonSource('demo-water', streets.waterGeoJson());
+    await map.addFillLayer(
+      'demo-water',
+      'demo-water-layer',
+      FillLayerProperties(fillColor: n ? '#1c2633' : '#aad3df'),
+    );
+    await map.addGeoJsonSource('demo-roads', streets.roadsGeoJson());
+    // Small streets first, big roads on top; width grows with the zoom.
+    Object width(double z10, double z16) => [
+          'interpolate', ['linear'], ['zoom'], 10, z10, 16, z16,
+        ];
+    for (final (id, classes, color, w10, w16) in [
+      ('demo-minor', [4, 5], n ? '#45556a' : '#ffffff', 0.4, 5.0),
+      ('demo-major', [2, 3], n ? '#5f7590' : '#fcd68a', 1.0, 8.0),
+      ('demo-motorway', [0, 1], n ? '#8a6d4a' : '#f29f5c', 1.5, 10.0),
+    ]) {
+      await map.addLineLayer(
+        'demo-roads',
+        id,
+        LineLayerProperties(lineColor: color, lineWidth: width(w10, w16), lineCap: 'round', lineJoin: 'round'),
+        filter: ['in', ['get', 'c'], ['literal', classes]],
+      );
+    }
   }
 
   Future<void> _addRouteLayers(MapLibreMapController map) async {
@@ -963,6 +994,38 @@ class _MapScreenState extends State<MapScreen> {
 
   /// Shown once the driver has moved the map while navigating: follows the
   /// car again, heading-up, with the speed-based zoom.
+  /// Map bearing in degrees (0 = north up), for the compass.
+  double _bearing = 0;
+
+  /// Compass under the search bar / guidance banner: the needle shows north;
+  /// a tap turns the map back to north up (before departure).
+  Widget _buildCompass() {
+    final top = MediaQuery.of(context).padding.top + (_navigating ? 104 : 76);
+    return Positioned(
+      top: top,
+      right: 12,
+      child: Material(
+        shape: const CircleBorder(),
+        elevation: 4,
+        color: _night ? const Color(0xFF263238) : Colors.white,
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: _navigating
+              ? null
+              : () => _map?.animateCamera(CameraUpdate.bearingTo(0)),
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: Transform.rotate(
+              angle: -_bearing * math.pi / 180,
+              child: CustomPaint(painter: _CompassPainter(night: _night)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildRecenterButton() {
     return Positioned(
       right: 16,
@@ -1388,9 +1451,8 @@ class _MapScreenState extends State<MapScreen> {
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
               // Compass below the search bar / guidance banner, not under it.
-              compassEnabled: !kIsWeb, // web cannot move it from under the search bar
-              compassViewPosition: CompassViewPosition.topRight,
-              compassViewMargins: const Point(16, 150),
+              // Our own compass (below), same on iPhone and in the web preview.
+              compassEnabled: false,
               myLocationEnabled: !Demo.enabled,
               myLocationRenderMode: MyLocationRenderMode.gps,
               myLocationTrackingMode: _navigating && _following
@@ -1399,10 +1461,14 @@ class _MapScreenState extends State<MapScreen> {
               onCameraTrackingDismissed: () {
                 if (_navigating && _following) setState(() => _following = false);
               },
-              trackCameraPosition: false,
+              trackCameraPosition: true,
               onMapCreated: (c) {
                 _map = c;
                 _styleReady = false;
+                c.addListener(() {
+                  final b = c.cameraPosition?.bearing ?? 0;
+                  if (mounted && (b - _bearing).abs() > 1) setState(() => _bearing = b);
+                });
               },
               onStyleLoadedCallback: _onStyleLoaded,
               onMapLongClick: (_, latLng) => _selectDestination(
@@ -1413,6 +1479,7 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
             ),
+            _buildCompass(),
             SafeArea(
               child: _navigating ? _buildNavigationTop() : _buildSearchTop(),
             ),
@@ -2185,4 +2252,39 @@ class _MapScreenState extends State<MapScreen> {
       child: Padding(padding: const EdgeInsets.all(16), child: child),
     ),
   );
+}
+
+/// North needle (red) and south needle (grey), with an "N".
+class _CompassPainter extends CustomPainter {
+  final bool night;
+  const _CompassPainter({required this.night});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    final r = size.width * 0.32;
+    final north = Path()
+      ..moveTo(c.dx, c.dy - r)
+      ..lineTo(c.dx + r * 0.32, c.dy)
+      ..lineTo(c.dx - r * 0.32, c.dy)
+      ..close();
+    final south = Path()
+      ..moveTo(c.dx, c.dy + r)
+      ..lineTo(c.dx + r * 0.32, c.dy)
+      ..lineTo(c.dx - r * 0.32, c.dy)
+      ..close();
+    canvas.drawPath(north, Paint()..color = const Color(0xFFE53935));
+    canvas.drawPath(south, Paint()..color = night ? const Color(0xFFB0BEC5) : const Color(0xFF90A4AE));
+    final tp = TextPainter(
+      text: TextSpan(
+        text: 'N',
+        style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: night ? Colors.white : Colors.black87),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, Offset(c.dx - tp.width / 2, c.dy - r - tp.height + 1));
+  }
+
+  @override
+  bool shouldRepaint(_CompassPainter old) => old.night != night;
 }

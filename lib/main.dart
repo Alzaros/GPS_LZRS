@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'i18n.dart';
@@ -6,6 +8,14 @@ import 'services/favorites.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (kIsWeb) {
+    // Web preview: MapLibre GL JS ships with the page (web/maplibre), so the
+    // map does not depend on a CDN and its worker stays same-origin.
+    MapLibreMap.webLibrarySource = const MapLibreJsSource.urls(
+      scriptUrl: 'maplibre/maplibre-gl.mjs',
+      styleUrl: 'maplibre/maplibre-gl.css',
+    );
+  }
   L10n.apply(await SettingsStore().language());
   runApp(const GpsPersoApp());
 }

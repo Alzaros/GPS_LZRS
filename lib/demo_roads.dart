@@ -1,0 +1,326 @@
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:http/http.dart' as http;
+
+import 'geo.dart';
+import 'i18n.dart';
+import 'services/routing.dart';
+
+/// Bordeaux street map of the web preview (web/preview/roads.json, made from
+/// OpenStreetMap by tool/preview/osm_roads.py) and a small router on it, so
+/// simulated trips follow real streets. Demo mode only.
+class DemoRoads {
+  DemoRoads._(this.bbox, this.roads, this.water) {
+    _buildGraph();
+  }
+
+  /// [west, south, east, north].
+  final List<double> bbox;
+
+  /// (class 0 motorway .. 5 residential, oneway, name, points).
+  final List<(int, bool, String, List<LatLon>)> roads;
+  final List<List<LatLon>> water;
+
+  static DemoRoads? _loaded;
+  static Future<DemoRoads?>? _loading;
+
+  /// Loads the street map once; null when the file is missing.
+  static Future<DemoRoads?> load() => _loading ??= () async {
+        try {
+          final res = await http.get(Uri.base.resolve('preview/roads.json'));
+          if (res.statusCode != 200) return null;
+          return _loaded = parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
+        } catch (_) {
+          return null;
+        }
+      }();
+
+  static DemoRoads? get loaded => _loaded;
+
+  static DemoRoads parse(Map<String, dynamic> j) {
+    List<LatLon> pts(List flat) => [
+          for (var i = 0; i + 1 < flat.length; i += 2)
+            LatLon((flat[i + 1] as num).toDouble(), (flat[i] as num).toDouble()),
+        ];
+    return DemoRoads._(
+      [for (final v in j['bbox'] as List) (v as num).toDouble()],
+      [
+        for (final r in j['roads'] as List)
+          ((r as List)[0] as int, r[1] == 1, r[2] as String, pts(r[3] as List)),
+      ],
+      [for (final w in j['water'] as List? ?? const []) pts(w as List)],
+    );
+  }
+
+  bool contains(LatLon p) => p.lon >= bbox[0] && p.lat >= bbox[1] && p.lon <= bbox[2] && p.lat <= bbox[3];
+
+  // ------------------------------------------------------------------ map
+
+  /// Roads as GeoJSON lines with a `c` (class) property, for the map style.
+  Map<String, dynamic> roadsGeoJson() => {
+        'type': 'FeatureCollection',
+        'features': [
+          for (final r in roads)
+            {
+              'type': 'Feature',
+              'properties': {'c': r.$1},
+              'geometry': {
+                'type': 'LineString',
+                'coordinates': [
+                  for (final p in r.$4) [p.lon, p.lat],
+                ],
+              },
+            },
+        ],
+      };
+
+  Map<String, dynamic> waterGeoJson() => {
+        'type': 'FeatureCollection',
+        'features': [
+          for (final w in water)
+            if (w.length >= 4)
+              {
+                'type': 'Feature',
+                'properties': <String, dynamic>{},
+                'geometry': {
+                  'type': 'Polygon',
+                  'coordinates': [
+                    [
+                      for (final p in w) [p.lon, p.lat],
+                    ],
+                  ],
+                },
+              },
+        ],
+      };
+
+  // ---------------------------------------------------------------- graph
+
+  final _nodes = <LatLon>[];
+  final _index = <String, int>{};
+
+  /// Per node: (to, meters, road index).
+  final _edges = <List<(int, double, int)>>[];
+
+  static const _kmh = [110.0, 90.0, 60.0, 50.0, 45.0, 30.0];
+  static const _limits = [90, 90, 50, 50, 50, 30];
+
+  int _node(LatLon p) {
+    final key = '${p.lat.toStringAsFixed(5)},${p.lon.toStringAsFixed(5)}';
+    return _index.putIfAbsent(key, () {
+      _nodes.add(p);
+      _edges.add([]);
+      return _nodes.length - 1;
+    });
+  }
+
+  void _buildGraph() {
+    for (var ri = 0; ri < roads.length; ri++) {
+      final r = roads[ri];
+      final pts = r.$4;
+      for (var i = 1; i < pts.length; i++) {
+        final a = _node(pts[i - 1]), b = _node(pts[i]);
+        if (a == b) continue;
+        final d = distanceMeters(pts[i - 1], pts[i]);
+        _edges[a].add((b, d, ri));
+        if (!r.$2) _edges[b].add((a, d, ri));
+      }
+    }
+  }
+
+  int _nearest(LatLon p) {
+    var best = 0;
+    var bestD = double.infinity;
+    final k = math.cos(p.lat * math.pi / 180);
+    for (var i = 0; i < _nodes.length; i++) {
+      if (_edges[i].isEmpty) continue;
+      final dy = _nodes[i].lat - p.lat, dx = (_nodes[i].lon - p.lon) * k;
+      final d = dx * dx + dy * dy;
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  /// Fastest path by legal-ish speeds; [weight] scales each road class and
+  /// [penalty] makes already used edges dearer (to get different routes).
+  List<(int, int)>? _path(int from, int to, List<double> weight, Set<int> penalised) {
+    final n = _nodes.length;
+    final dist = List<double>.filled(n, double.infinity);
+    final prev = List<int>.filled(n, -1);
+    final prevRoad = List<int>.filled(n, -1);
+    final heap = _Heap();
+    dist[from] = 0;
+    heap.push(0, from);
+    while (heap.isNotEmpty) {
+      final (d, u) = heap.pop();
+      if (d > dist[u]) continue;
+      if (u == to) break;
+      for (final (v, m, ri) in _edges[u]) {
+        final c = roads[ri].$1;
+        var cost = m / (_kmh[c] / 3.6) * weight[c];
+        if (penalised.contains(u * 31 + v)) cost *= 1.6;
+        final nd = d + cost;
+        if (nd < dist[v]) {
+          dist[v] = nd;
+          prev[v] = u;
+          prevRoad[v] = ri;
+          heap.push(nd, v);
+        }
+      }
+    }
+    if (from == to || prev[to] < 0) return null;
+    final out = <(int, int)>[];
+    for (var v = to; v != from; v = prev[v]) {
+      out.add((v, prevRoad[v]));
+    }
+    out.add((from, prevRoad[out.last.$1]));
+    return out.reversed.toList();
+  }
+
+  /// Up to three different routes, best first for [mode].
+  List<RouteResult> routes(LatLon a, LatLon b, RouteMode mode, RouteAvoid avoid) {
+    final weight = switch (mode) {
+      RouteMode.fast => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      RouteMode.normal => [1.1, 1.05, 1.0, 1.0, 1.0, 1.1],
+      RouteMode.chill => [3.0, 2.5, 1.6, 1.1, 1.0, 1.0],
+    };
+    if (avoid.motorways) weight[0] = 50;
+    final from = _nearest(a), to = _nearest(b);
+    final used = <int>{};
+    final out = <RouteResult>[];
+    for (var k = 0; k < 3; k++) {
+      final p = _path(from, to, weight, used);
+      if (p == null) break;
+      for (var i = 1; i < p.length; i++) {
+        used.add(p[i - 1].$1 * 31 + p[i].$1);
+      }
+      out.add(_toRoute(p, 'abc'[k]));
+    }
+    return out;
+  }
+
+  RouteResult _toRoute(List<(int, int)> path, String label) {
+    final pts = [for (final (n, _) in path) _nodes[n]];
+    final cum = cumulativeDistances(pts);
+    var seconds = 0.0, motorway = 0.0;
+    final limits = <SpeedLimitSection>[];
+    final ranges = <(double, double)>[];
+    final maneuvers = <Maneuver>[];
+    for (var i = 1; i < path.length; i++) {
+      final c = roads[path[i].$2].$1;
+      final seg = cum[i] - cum[i - 1];
+      seconds += seg / (_kmh[c] / 3.6);
+      if (c == 0) {
+        motorway += seg;
+        if (ranges.isNotEmpty && ranges.last.$2 == cum[i - 1]) {
+          ranges[ranges.length - 1] = (ranges.last.$1, cum[i]);
+        } else {
+          ranges.add((cum[i - 1], cum[i]));
+        }
+      }
+      if (limits.isNotEmpty && limits.last.kmh == _limits[c] && limits.last.endMeters == cum[i - 1]) {
+        limits[limits.length - 1] = SpeedLimitSection(limits.last.startMeters, cum[i], _limits[c]);
+      } else {
+        limits.add(SpeedLimitSection(cum[i - 1], cum[i], _limits[c]));
+      }
+      // A turn where the street changes name.
+      if (i + 1 < path.length && path[i + 1].$2 != path[i].$2) {
+        final next = roads[path[i + 1].$2];
+        final name = next.$3;
+        if (name.isEmpty || name == roads[path[i].$2].$3) continue;
+        final turn = _turnAngle(pts[i - 1], pts[i], pts[i + 1]);
+        if (turn.abs() < 25) continue;
+        final right = turn > 0;
+        final sharp = turn.abs() > 120;
+        maneuvers.add(Maneuver(
+          cum[i],
+          right ? (sharp ? 'SHARP_RIGHT' : 'TURN_RIGHT') : (sharp ? 'SHARP_LEFT' : 'TURN_LEFT'),
+          tr('Tournez à ${right ? 'droite' : 'gauche'} dans $name.', 'Turn ${right ? 'right' : 'left'} onto $name.'),
+        ));
+      }
+    }
+    final length = cum.last;
+    maneuvers.add(Maneuver(length, 'ARRIVE', tr('Vous êtes arrivé.', 'You have arrived.')));
+    // One simulated jam on the first route, to show the red stretch and alert.
+    final jam = label == 'a' && length > 1500;
+    return RouteResult(
+      label: label,
+      points: pts,
+      travelTimeSeconds: seconds.round() + (jam ? 150 : 0),
+      trafficDelaySeconds: jam ? 150 : 0,
+      lengthMeters: length,
+      motorwayMeters: motorway,
+      hasToll: false,
+      maneuvers: maneuvers,
+      traffic: jam ? [TrafficSection(length * 0.45, 150, 'JAM', length * 0.55)] : const [],
+      speedLimits: limits,
+      motorwayRanges: ranges,
+    );
+  }
+
+  /// Signed turn in degrees at [b] (positive = right).
+  static double _turnAngle(LatLon a, LatLon b, LatLon c) {
+    double bearing(LatLon p, LatLon q) =>
+        math.atan2((q.lon - p.lon) * math.cos(p.lat * math.pi / 180), q.lat - p.lat) * 180 / math.pi;
+    var d = bearing(b, c) - bearing(a, b);
+    while (d > 180) {
+      d -= 360;
+    }
+    while (d < -180) {
+      d += 360;
+    }
+    return d;
+  }
+}
+
+/// Minimal binary heap of (priority, node).
+class _Heap {
+  final _p = <double>[];
+  final _v = <int>[];
+  bool get isNotEmpty => _p.isNotEmpty;
+
+  void push(double p, int v) {
+    _p.add(p);
+    _v.add(v);
+    var i = _p.length - 1;
+    while (i > 0) {
+      final parent = (i - 1) >> 1;
+      if (_p[parent] <= _p[i]) break;
+      _swap(i, parent);
+      i = parent;
+    }
+  }
+
+  (double, int) pop() {
+    final top = (_p[0], _v[0]);
+    final lastP = _p.removeLast(), lastV = _v.removeLast();
+    if (_p.isNotEmpty) {
+      _p[0] = lastP;
+      _v[0] = lastV;
+      var i = 0;
+      while (true) {
+        final l = 2 * i + 1, r = l + 1;
+        var m = i;
+        if (l < _p.length && _p[l] < _p[m]) m = l;
+        if (r < _p.length && _p[r] < _p[m]) m = r;
+        if (m == i) break;
+        _swap(i, m);
+        i = m;
+      }
+    }
+    return top;
+  }
+
+  void _swap(int a, int b) {
+    final tp = _p[a];
+    _p[a] = _p[b];
+    _p[b] = tp;
+    final tv = _v[a];
+    _v[a] = _v[b];
+    _v[b] = tv;
+  }
+}
