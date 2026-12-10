@@ -85,6 +85,9 @@ class _MapScreenState extends State<MapScreen> {
 
   // Navigation
   bool _navigating = false;
+  // False once the driver pans the map while navigating: the camera stops
+  // following the car until "Recentrer" is tapped.
+  bool _following = true;
   GuidanceState? _guidance;
   Timer? _rerouteTimer;
   int _offRouteCount = 0;
@@ -119,7 +122,7 @@ class _MapScreenState extends State<MapScreen> {
     _startLocation();
     // Automatic day/night switch.
     _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      final n = Config.isNight(DateTime.now());
+      final n = Config.isNight(DateTime.now(), _position);
       if (n != _autoNight) setState(() => _autoNight = n);
     });
   }
@@ -407,6 +410,7 @@ class _MapScreenState extends State<MapScreen> {
   void _startNavigation() {
     setState(() {
       _navigating = true;
+      _following = true;
       _offRouteCount = 0;
       _navStart = DateTime.now();
       _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
@@ -643,6 +647,7 @@ class _MapScreenState extends State<MapScreen> {
 
   /// Zooms out at speed (motorway) and in at low speed (town), like Waze.
   void _updateAutoZoom() {
+    if (!_following) return; // the driver is looking around the map
     final kmh = _speedKmh ?? 0;
     final zoom = kmh > 100
         ? 13.0
@@ -742,6 +747,28 @@ class _MapScreenState extends State<MapScreen> {
         child: const Icon(Icons.report_problem_outlined),
       ),
     );
+  }
+
+  /// Shown once the driver has moved the map while navigating: follows the
+  /// car again, heading-up, with the speed-based zoom.
+  Widget _buildRecenterButton() {
+    return Positioned(
+      right: 16,
+      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + 72,
+      child: FloatingActionButton.extended(
+        heroTag: 'recenter',
+        onPressed: _recenter,
+        icon: const Icon(Icons.navigation),
+        label: Text(tr('Recentrer', 'Re-centre')),
+      ),
+    );
+  }
+
+  void _recenter() {
+    setState(() => _following = true);
+    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
+    _autoZoom = null;
+    _updateAutoZoom();
   }
 
   // ---------------------------------------------------------------- Favourites
@@ -1130,15 +1157,18 @@ class _MapScreenState extends State<MapScreen> {
               // point, and keep following the car when navigating.
               initialCameraPosition: CameraPosition(
                 target: _position == null
-                    ? const LatLng(46.32, -0.46)
+                    ? LatLng(Config.defaultPosition.lat, Config.defaultPosition.lon)
                     : LatLng(_position!.lat, _position!.lon),
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
               myLocationEnabled: true,
               myLocationRenderMode: MyLocationRenderMode.gps,
-              myLocationTrackingMode: _navigating
+              myLocationTrackingMode: _navigating && _following
                   ? MyLocationTrackingMode.trackingGps
                   : MyLocationTrackingMode.none,
+              onCameraTrackingDismissed: () {
+                if (_navigating && _following) setState(() => _following = false);
+              },
               trackCameraPosition: false,
               onMapCreated: (c) {
                 _map = c;
@@ -1188,6 +1218,7 @@ class _MapScreenState extends State<MapScreen> {
               ),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildReportButton(),
+            if (_navigating && !_following) _buildRecenterButton(),
             if (_offlineStatus != null)
               Positioned(
                 left: 24,

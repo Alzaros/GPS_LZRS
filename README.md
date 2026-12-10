@@ -4,7 +4,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 ## Features (prototype)
 
-- **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark from 7 pm to 7 am), Light or Dark.
+- **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark between sunset and sunrise at the current position, computed on the phone), Light or Dark.
 - **Live traffic**: TomTom traffic flow overlay, toggle in settings.
 - **Route modes**, picked on the route card before each trip (last choice remembered):
   - **Rapide**: minimal travel time with live traffic, any road; TomTom alternatives compared, rerouting every minute.
