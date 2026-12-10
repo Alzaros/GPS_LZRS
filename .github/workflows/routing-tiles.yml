@@ -6,8 +6,6 @@ name: Routing tiles (Nouvelle-Aquitaine)
 # Manual only: run it when the road data should be refreshed (monthly is plenty).
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/project-thread-ek7jl7]
 
 concurrency:
   group: routing-tiles
