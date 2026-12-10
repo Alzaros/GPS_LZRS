@@ -11,7 +11,7 @@ permissions:
 jobs:
   locate:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout cannot
       # fetch by SHA, so clone the branch directly.
