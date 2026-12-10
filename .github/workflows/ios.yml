@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel  # arm64 macOS runners are often capacity-limited
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout cannot
       # fetch by SHA, so clone the pushed branch directly.
@@ -48,6 +48,16 @@ jobs:
             echo "::error::Missing TOMTOMSECRET repository secret"
             exit 1
           fi
+
+      # Resolve Swift packages on their own, with the system git and visible
+      # logs: inside "flutter build" the resolution was silent and hit the
+      # job timeout once.
+      - name: Resolve Swift packages
+        timeout-minutes: 25
+        run: |
+          flutter build ios --config-only --release --no-codesign
+          xcodebuild -resolvePackageDependencies \
+            -workspace ios/Runner.xcworkspace -scheme Runner -scmProvider system
 
       - name: Build iOS (no codesign)
         env:
