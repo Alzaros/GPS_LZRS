@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GPS LZRS, aperçu</title>
+  <meta name="claude:search" content="Interactive web preview of a personal navigation app for iPhone. Search a destination, compare three routes, start a simulated drive and check banners, alerts and settings. Phone-shaped map interface, light or dark.">
+  <meta name="description" content="GPS LZRS web preview (simulated GPS and routes).">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <style>
+    html, body { margin: 0; height: 100%; background: #1b1f24; font-family: -apple-system, system-ui, sans-serif; }
+    #wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: 8px; }
+    #phone { position: relative; width: 100%; height: 100%; overflow: hidden; background: #2b3440; }
+    #note { color: #c9d1d9; font-size: 13px; text-align: center; padding: 0 12px; }
+    #loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #c9d1d9; font-size: 15px; }
+    /* On a computer, show it at iPhone size. */
+    @media (min-width: 600px) and (min-height: 700px) {
+      #phone { width: 393px; height: min(852px, calc(100vh - 60px)); border-radius: 36px; box-shadow: 0 0 0 10px #000, 0 20px 60px rgba(0,0,0,.5); }
+    }
+    @media (max-width: 599px), (max-height: 699px) { #note { display: none; } }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div id="phone"><div id="loading">Chargement de l'aperçu…</div></div>
+    <div id="note">Aperçu de l'interface : GPS, recherche et trajets simulés, carte sans rues.</div>
+  </div>
+  <script src="flutter.js"></script>
+  <script>
+    {{flutter_build_config}}
+  </script>
+  <script>
+    _flutter.loader.load({
+      onEntrypointLoaded: async (engineInitializer) => {
+        const appRunner = await engineInitializer.initializeEngine({
+          hostElement: document.getElementById('phone'),
+        });
+        document.getElementById('loading').remove();
+        await appRunner.runApp();
+      },
+    });
+  </script>
+</body>
+</html>

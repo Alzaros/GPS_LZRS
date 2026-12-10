@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' show Point;
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -290,6 +291,11 @@ class _MapScreenState extends State<MapScreen> {
     final map = _map;
     if (map == null) return;
     _styleReady = true;
+    if (Demo.enabled) {
+      // No traffic tiles in the preview (no key, no network).
+      await _addRouteLayers(map);
+      return;
+    }
     await map.addSource(
       'traffic',
       RasterSourceProperties(
@@ -305,6 +311,10 @@ class _MapScreenState extends State<MapScreen> {
     );
     await map.setLayerVisibility('traffic-layer', _trafficLayer);
 
+    await _addRouteLayers(map);
+  }
+
+  Future<void> _addRouteLayers(MapLibreMapController map) async {
     await map.addGeoJsonSource('route-alt', _lineGeoJson(null));
     await map.addLineLayer(
       'route-alt',
@@ -1325,6 +1335,7 @@ class _MapScreenState extends State<MapScreen> {
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
               // Compass below the search bar / guidance banner, not under it.
+              compassEnabled: !kIsWeb, // web cannot move it from under the search bar
               compassViewPosition: CompassViewPosition.topRight,
               compassViewMargins: const Point(16, 150),
               myLocationEnabled: !Demo.enabled,
@@ -1977,6 +1988,7 @@ class _MapScreenState extends State<MapScreen> {
                   ),
                   visualDensity: VisualDensity.compact,
                 ),
+              if ((r.motorwayShare * 100).round() >= 5)
               Chip(
                 label: Text('${(r.motorwayShare * 100).round()} % ${tr('autoroute', 'motorway')}'),
                 visualDensity: VisualDensity.compact,

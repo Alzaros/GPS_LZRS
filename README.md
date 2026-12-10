@@ -32,6 +32,8 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Report a problem**: an orange button while driving logs, in one tap, the position, time, speed, route mode, destination, next instruction and the current route (simplified). Settings > Reports lists them (tap to see the spot on the map, add a note, delete) and exports them as a GeoJSON file through the iOS share sheet (opens in geojson.io, uMap, QGIS).
 - **Languages**: French and English. Follows the phone language (French phones get French, any other language English) or a manual choice in settings. Strings are written inline as `tr('français', 'English')` (`lib/i18n.dart`); TomTom instructions and Photon results follow the same language.
 
+- **Web preview** (`tool/build_web_preview.sh`): the same interface in a browser in demo mode (`--dart-define=DEMO=true`): simulated position in Bordeaux, sample search results, three simulated routes and a car that drives along the route. No network calls and no TomTom key, so the map has no streets. Used to check the interface before each iPhone build.
+
 ## Planned
 
 - Own routing engine for the rest of France (one Geofabrik extract per region in the tiles workflow).
