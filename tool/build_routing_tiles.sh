@@ -7,7 +7,8 @@
 # Needs pyvalhalla pinned to the Valhalla version of valhalla-mobile
 # (see packages/valhalla_router/ios/valhalla_router/Package.swift), so that
 # tiles and engine match: pip install pyvalhalla==3.6.3
-# Run it with that environment's python first on PATH.
+# Run it with that environment's python first on PATH. Also needs osmium-tool
+# when several extracts are given.
 set -euo pipefail
 
 out="$(realpath -m "$1")"; shift
@@ -21,11 +22,22 @@ work = sys.argv[1]
 config = get_config(tile_extract="", tile_dir=f"{work}/tiles")
 m = config["mjolnir"]
 m["tile_extract"] = ""
-# No admin or timezone databases: France defaults are fine for cars.
-for key in ("admin", "timezone", "traffic_extract", "transit_dir", "landmarks"):
-    m.pop(key, None)
+# No admin or timezone databases (France defaults are fine for cars): point
+# them at files that do not exist rather than dropping the keys.
+for key in ("admin", "timezone", "traffic_extract", "landmarks"):
+    if key in m:
+        m[key] = f"{work}/none-{key}"
+m["transit_dir"] = f"{work}/transit"
+m["logging"] = {"type": "std_out", "color": False}
 json.dump(config, sys.stdout, indent=1)
 PY
+
+# Regional extracts overlap at their borders: merge them (deduplicated)
+# into one sorted file first.
+if [ "$#" -gt 1 ]; then
+  osmium merge --overwrite -o "$work/input.osm.pbf" "$@"
+  set -- "$work/input.osm.pbf"
+fi
 
 python -m valhalla valhalla_build_tiles -c "$work/valhalla.json" "$@"
 

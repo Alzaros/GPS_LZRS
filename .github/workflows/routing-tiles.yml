@@ -44,8 +44,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Valhalla
-        run: pip install "pyvalhalla==${PYVALHALLA_VERSION}"
+      - name: Install Valhalla and osmium
+        run: |
+          pip install "pyvalhalla==${PYVALHALLA_VERSION}"
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
 
       - name: Download OpenStreetMap extracts
         run: |
