@@ -20,7 +20,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 ## Planned
 
-- Toll saver option: suggest up to 3 exit/re-entry points when it saves at least 2 EUR (APRR/AREA open data first, then Vinci and Sanef).
+- Toll saver option: suggest up to 3 exit/re-entry points when it saves at least 2 EUR. Class-1 price data for ASF, APRR and AREA is ready in [`assets/tolls/`](assets/tolls/README.md); Cofiroute, Escota and Sanef still to add.
 - Legal "danger zone" alerts from the official speed camera list (data.gouv.fr), never exact positions.
 - Self-hosted routing (GraphHopper or Valhalla) with a custom profile.
 - CarPlay (requires a paid Apple developer account and an Apple entitlement).
