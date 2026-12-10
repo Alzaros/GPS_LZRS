@@ -29,7 +29,14 @@ class _MapScreenState extends State<MapScreen> {
 
   MapLibreMapController? _map;
   bool _styleReady = false;
-  late bool _night = Config.isNight(DateTime.now());
+  bool _autoNight = Config.isNight(DateTime.now());
+  String _themeMode = 'auto'; // auto | light | dark
+
+  bool get _night => switch (_themeMode) {
+        'light' => false,
+        'dark' => true,
+        _ => _autoNight,
+      };
   Timer? _nightTimer;
 
   LatLon? _position;
@@ -70,7 +77,7 @@ class _MapScreenState extends State<MapScreen> {
     // Automatic day/night switch.
     _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
       final n = Config.isNight(DateTime.now());
-      if (n != _night) setState(() => _night = n);
+      if (n != _autoNight) setState(() => _autoNight = n);
     });
   }
 
@@ -88,12 +95,14 @@ class _MapScreenState extends State<MapScreen> {
     final small = await _settings.smallRoads();
     final detour = await _settings.detourMinutes(Config.defaultDetourMinutes);
     final traffic = await _settings.trafficLayer();
+    final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     if (!mounted) return;
     setState(() {
       _smallRoads = small;
       _detourMinutes = detour;
       _trafficLayer = traffic;
+      _themeMode = themeMode;
       _favorites = favs;
     });
   }
@@ -465,6 +474,21 @@ class _MapScreenState extends State<MapScreen> {
                 label: '+$_detourMinutes min',
                 onChanged: _smallRoads ? (v) => update(() => _detourMinutes = v.round()) : null,
                 onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
+              ),
+              const SizedBox(height: 8),
+              const Text('Thème de la carte'),
+              const SizedBox(height: 8),
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'auto', label: Text('Auto'), icon: Icon(Icons.brightness_auto)),
+                  ButtonSegment(value: 'light', label: Text('Clair'), icon: Icon(Icons.light_mode)),
+                  ButtonSegment(value: 'dark', label: Text('Sombre'), icon: Icon(Icons.dark_mode)),
+                ],
+                selected: {_themeMode},
+                onSelectionChanged: (v) {
+                  update(() => _themeMode = v.first);
+                  _settings.setThemeMode(v.first);
+                },
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,

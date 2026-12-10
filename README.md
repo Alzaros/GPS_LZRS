@@ -4,7 +4,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 ## Features (prototype)
 
-- **Map**: OpenFreeMap styles (OpenStreetMap data), automatic dark theme from 7 pm to 7 am.
+- **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark from 7 pm to 7 am), Light or Dark.
 - **Live traffic**: TomTom traffic flow overlay, toggle in settings.
 - **Small-roads mode**: computes the fastest route plus variants that avoid motorways (TomTom `routeType=thrilling`, `avoid=motorways`), then keeps the one with the least motorway that costs at most N extra minutes (slider, 0 to 30 min, default 10). Travel times always use legal speeds. Unpaved roads are always avoided.
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Automatic rerouting every 3 minutes for traffic and when leaving the route.
