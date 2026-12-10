@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'demo_roads.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'services/danger_zones.dart';
@@ -26,41 +27,19 @@ class Demo {
 
   /// Map style without tiles: a plain ground with a light grid, so moving and
   /// turning the map stays visible.
-  static String style(bool night) {
-    final bg = night ? '#2b3440' : '#eef0e6';
-    final grid = night ? '#3a4656' : '#dadccf';
-    final lines = <Map<String, dynamic>>[];
-    for (var i = -60; i <= 60; i++) {
-      final lat = start.lat + i * 0.01;
-      final lon = start.lon + i * 0.014;
-      lines.add(_line([[start.lon - 1, lat], [start.lon + 1, lat]]));
-      lines.add(_line([[lon, start.lat - 1], [lon, start.lat + 1]]));
-    }
-    return jsonEncode({
-      'version': 8,
-      'sources': {
-        'grid': {
-          'type': 'geojson',
-          'data': {'type': 'FeatureCollection', 'features': lines},
-        },
-      },
-      'layers': [
-        {'id': 'bg', 'type': 'background', 'paint': {'background-color': bg}},
-        {
-          'id': 'grid',
-          'type': 'line',
-          'source': 'grid',
-          'paint': {'line-color': grid, 'line-width': 1},
-        },
-      ],
-    });
-  }
-
-  static Map<String, dynamic> _line(List<List<double>> c) => {
-    'type': 'Feature',
-    'properties': <String, dynamic>{},
-    'geometry': {'type': 'LineString', 'coordinates': c},
-  };
+  /// Map style without tiles: a plain ground. The Bordeaux streets
+  /// (web/preview/roads.json) are added on top once loaded.
+  static String style(bool night) => jsonEncode({
+        'version': 8,
+        'sources': <String, dynamic>{},
+        'layers': [
+          {
+            'id': 'bg',
+            'type': 'background',
+            'paint': {'background-color': night ? '#2b3440' : '#ece9e1'},
+          },
+        ],
+      });
 
   static const _places = [
     Place('Carrefour Bordeaux Lac', 'Avenue des 40 Journaux, 33300 Bordeaux', LatLon(44.8826, -0.5654)),
@@ -97,9 +76,32 @@ class Demo {
     ];
   }
 
+  static double _ecoCost(RouteResult r) => r.travelTimeSeconds + r.motorwayMeters * 0.06;
+
   /// Three plausible routes: a direct one and two that bend to each side.
   static RoutePlan plan(LatLon from, LatLon to, RouteMode mode,
       {bool alternatives = true, RouteAvoid avoid = const RouteAvoid()}) {
+    final streets = DemoRoads.loaded;
+    if (streets != null && streets.contains(from) && streets.contains(to)) {
+      final routes = streets.routes(from, to, mode, avoid)
+        ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+      if (routes.isNotEmpty) {
+        // Same routes and times in every mode; only the preselection changes.
+        final fastest = routes.first;
+        final chosen = switch (mode) {
+          RouteMode.fast => fastest,
+          // Eco: up to 1 min slower for 1 km less motorway.
+          RouteMode.normal => routes.reduce((a, b) =>
+              _ecoCost(b) < _ecoCost(a) ? b : a),
+          // Calmest within the detour budget (2x the fastest time here).
+          RouteMode.chill => routes
+              .where((r) => r.travelTimeSeconds <= fastest.travelTimeSeconds * 2)
+              .reduce((a, b) => b.motorwayShare < a.motorwayShare ? b : a),
+        };
+        return RoutePlan(chosen, fastest,
+            alternatives ? routes.where((r) => !identical(r, chosen)).toList() : const []);
+      }
+    }
     final direct = distanceMeters(from, to);
     // Mode decides how fast and how "motorway" each variant is.
     final variants = <(double bend, double kmh, double motorway, String label)>[

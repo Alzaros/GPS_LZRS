@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:math' show Point;
+import 'dart:math' as math;
 
 import 'package:audioplayers/audioplayers.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -11,17 +10,16 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'config.dart';
 import 'demo.dart';
+import 'demo_roads.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'navigation.dart';
-import 'reports_screen.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
 import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
-import 'services/reports.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
@@ -44,8 +42,6 @@ class _MapScreenState extends State<MapScreen> {
   final _dangerZones = DangerZoneService();
   final _offlineAuto = OfflineAutoService();
   final _tollSaver = TollSaverService();
-  final _reportStore = ReportStore();
-  int _reportCount = 0;
 
   // Péage malin: suggested automatically on toll routes, the user accepts or
   // ignores it for this trip.
@@ -166,7 +162,6 @@ class _MapScreenState extends State<MapScreen> {
     final traffic = await _settings.trafficLayer();
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
-    final reports = await _reportStore.load();
     final recent = await _recentStore.load();
     if (!mounted) return;
     setState(() {
@@ -175,7 +170,6 @@ class _MapScreenState extends State<MapScreen> {
       _trafficLayer = traffic;
       _themeMode = themeMode;
       _favorites = favs;
-      _reportCount = reports.length;
       _recent = recent;
     });
     _searchFocus.addListener(() {
@@ -295,7 +289,9 @@ class _MapScreenState extends State<MapScreen> {
     if (map == null) return;
     _styleReady = true;
     if (Demo.enabled) {
-      // No traffic tiles in the preview (no key, no network).
+      // No traffic tiles in the preview (no key, no network): the Bordeaux
+      // streets shipped with the page instead.
+      await _addDemoStreets(map);
       await _addRouteLayers(map);
       return;
     }
@@ -315,6 +311,35 @@ class _MapScreenState extends State<MapScreen> {
     await map.setLayerVisibility('traffic-layer', _trafficLayer);
 
     await _addRouteLayers(map);
+  }
+
+  Future<void> _addDemoStreets(MapLibreMapController map) async {
+    final streets = await DemoRoads.load();
+    if (streets == null || !mounted) return;
+    final n = _night;
+    await map.addGeoJsonSource('demo-water', streets.waterGeoJson());
+    await map.addFillLayer(
+      'demo-water',
+      'demo-water-layer',
+      FillLayerProperties(fillColor: n ? '#1c2633' : '#aad3df'),
+    );
+    await map.addGeoJsonSource('demo-roads', streets.roadsGeoJson());
+    // Small streets first, big roads on top; width grows with the zoom.
+    Object width(double z10, double z16) => [
+          'interpolate', ['linear'], ['zoom'], 10, z10, 16, z16,
+        ];
+    for (final (id, classes, color, w10, w16) in [
+      ('demo-minor', [4, 5], n ? '#45556a' : '#ffffff', 0.4, 5.0),
+      ('demo-major', [2, 3], n ? '#5f7590' : '#fcd68a', 1.0, 8.0),
+      ('demo-motorway', [0, 1], n ? '#8a6d4a' : '#f29f5c', 1.5, 10.0),
+    ]) {
+      await map.addLineLayer(
+        'demo-roads',
+        id,
+        LineLayerProperties(lineColor: color, lineWidth: width(w10, w16), lineCap: 'round', lineJoin: 'round'),
+        filter: ['in', ['get', 'c'], ['literal', classes]],
+      );
+    }
   }
 
   Future<void> _addRouteLayers(MapLibreMapController map) async {
@@ -527,6 +552,7 @@ class _MapScreenState extends State<MapScreen> {
       _destination = place;
       _avoid = const RouteAvoid();
       _results = [];
+      _searchMessage = null;
       _searchCtrl.text = place.name;
     });
     await _computeRoute(fit: true);
@@ -624,7 +650,7 @@ class _MapScreenState extends State<MapScreen> {
       _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
     });
     _drawRoute();
-    WakelockPlus.enable(); // keep the screen on while driving
+    WakelockPlus.enable().catchError((_) {}); // refused on some browsers // keep the screen on while driving
     // Map turns with the direction of travel (course from GPS), heading-up.
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
     _autoZoom = null;
@@ -638,7 +664,7 @@ class _MapScreenState extends State<MapScreen> {
 
   void _stopNavigation() {
     _rerouteTimer?.cancel();
-    WakelockPlus.disable();
+    WakelockPlus.disable().catchError((_) {});
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
     setState(() {
       _navigating = false;
@@ -873,96 +899,46 @@ class _MapScreenState extends State<MapScreen> {
     _map?.animateCamera(CameraUpdate.zoomTo(zoom), duration: const Duration(milliseconds: 800));
   }
 
-  // ---------------------------------------------------------------- Reports
-
-  String _modeName(RouteMode m) => modeDisplayName(m.name);
-
-  /// One tap while driving: logs where, when and on which route a problem
-  /// happened, to look at later from the settings.
-  Future<void> _reportProblem() async {
-    final pos = _position;
-    final messenger = ScaffoldMessenger.of(context);
-    if (pos == null) {
-      messenger.showSnackBar(SnackBar(
-        content: Text(tr('Position GPS pas encore disponible.', 'GPS position not available yet.')),
-      ));
-      return;
-    }
-    HapticFeedback.mediumImpact();
-    final route = _plan?.chosen;
-    final g = _guidance;
-    final report = ProblemReport(
-      time: DateTime.now(),
-      position: pos,
-      speedKmh: _speedKmh,
-      mode: _mode.name,
-      destination: _destination?.name,
-      destinationPosition: _destination?.position,
-      routeLengthMeters: route?.lengthMeters,
-      routeSeconds: route?.travelTimeSeconds,
-      alongMeters: g?.alongMeters,
-      nextInstruction: g?.next?.message,
-      route: route == null ? const [] : simplifyRoute(route.points),
-    );
-    final all = await _reportStore.add(report);
-    if (!mounted) return;
-    setState(() => _reportCount = all.length);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(SnackBar(
-      content: Text(tr('Problème signalé', 'Problem reported')),
-      duration: const Duration(seconds: 5),
-      action: SnackBarAction(
-        label: tr('Ajouter une note', 'Add a note'),
-        onPressed: () async {
-          final note = await askReportNote(context, '');
-          if (note == null || note.isEmpty) return;
-          final list = await _reportStore.load();
-          for (final r in list) {
-            if (r.time == report.time) r.note = note;
-          }
-          await _reportStore.save(list);
-        },
-      ),
-    ));
-  }
-
-  void _openReports() {
-    final theme = Theme.of(context);
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(
-          builder: (_) => Theme(
-            data: theme,
-            child: ReportsScreen(
-              store: _reportStore,
-              onShow: (p) => _map?.animateCamera(
-                CameraUpdate.newLatLngZoom(LatLng(p.lat, p.lon), 16),
-              ),
-            ),
-          ),
-        ))
-        .then((_) async {
-          final n = (await _reportStore.load()).length;
-          if (mounted) setState(() => _reportCount = n);
-        });
-  }
-
-  Widget _buildReportButton() {
-    return Positioned(
-      right: 16,
-      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24),
-      child: FloatingActionButton(
-        heroTag: 'report',
-        tooltip: tr('Signaler un problème', 'Report a problem'),
-        backgroundColor: const Color(0xFFFF9100),
-        foregroundColor: Colors.black,
-        onPressed: _reportProblem,
-        child: const Icon(Icons.report_problem_outlined),
-      ),
-    );
-  }
+  String _modeName(RouteMode m) => switch (m) {
+        RouteMode.fast => tr('Rapide', 'Fast'),
+        RouteMode.chill => 'Chill',
+        RouteMode.normal => 'Normal',
+      };
 
   /// Shown once the driver has moved the map while navigating: follows the
   /// car again, heading-up, with the speed-based zoom.
+  /// Map bearing in degrees (0 = north up), for the compass.
+  double _bearing = 0;
+
+  /// Compass under the search bar / guidance banner: the needle shows north;
+  /// a tap turns the map back to north up (before departure).
+  Widget _buildCompass() {
+    final top = MediaQuery.of(context).padding.top + (_navigating ? 104 : 76);
+    return Positioned(
+      top: top,
+      right: 12,
+      child: Material(
+        shape: const CircleBorder(),
+        elevation: 4,
+        color: _night ? const Color(0xFF263238) : Colors.white,
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: _navigating
+              ? null
+              : () => _map?.animateCamera(CameraUpdate.bearingTo(0)),
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: Transform.rotate(
+              angle: -_bearing * math.pi / 180,
+              child: CustomPaint(painter: _CompassPainter(night: _night)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildRecenterButton() {
     return Positioned(
       right: 16,
@@ -1334,20 +1310,6 @@ class _MapScreenState extends State<MapScreen> {
                     }
                   },
                 ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.report_problem_outlined),
-                  title: Text(tr('Signalements', 'Reports')),
-                  subtitle: Text(tr(
-                    '$_reportCount enregistré(s) · voir et exporter',
-                    '$_reportCount saved · view and export',
-                  )),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _openReports();
-                  },
-                ),
               ],
             ),
           );
@@ -1388,9 +1350,8 @@ class _MapScreenState extends State<MapScreen> {
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
               // Compass below the search bar / guidance banner, not under it.
-              compassEnabled: !kIsWeb, // web cannot move it from under the search bar
-              compassViewPosition: CompassViewPosition.topRight,
-              compassViewMargins: const Point(16, 150),
+              // Our own compass (below), same on iPhone and in the web preview.
+              compassEnabled: false,
               myLocationEnabled: !Demo.enabled,
               myLocationRenderMode: MyLocationRenderMode.gps,
               myLocationTrackingMode: _navigating && _following
@@ -1399,10 +1360,14 @@ class _MapScreenState extends State<MapScreen> {
               onCameraTrackingDismissed: () {
                 if (_navigating && _following) setState(() => _following = false);
               },
-              trackCameraPosition: false,
+              trackCameraPosition: true,
               onMapCreated: (c) {
                 _map = c;
                 _styleReady = false;
+                c.addListener(() {
+                  final b = c.cameraPosition?.bearing ?? 0;
+                  if (mounted && (b - _bearing).abs() > 1) setState(() => _bearing = b);
+                });
               },
               onStyleLoadedCallback: _onStyleLoaded,
               onMapLongClick: (_, latLng) => _selectDestination(
@@ -1413,6 +1378,7 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
             ),
+            _buildCompass(),
             SafeArea(
               child: _navigating ? _buildNavigationTop() : _buildSearchTop(),
             ),
@@ -1447,7 +1413,6 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
-            if (_navigating || (_speedKmh ?? 0) > 5) _buildReportButton(),
             if (_navigating && !_following) _buildRecenterButton(),
             if (_offlineStatus != null)
               Positioned(
@@ -2118,9 +2083,9 @@ class _MapScreenState extends State<MapScreen> {
   /// Up to 3 routes side by side (Waze-style): tap one to take it.
   Widget _buildRouteChoices(RoutePlan plan) {
     final options = plan.options;
-    final best = options
-        .map((o) => o.travelTimeSeconds)
-        .reduce((a, b) => a < b ? a : b);
+    // Exactly one card is "fastest", even when two are within a minute.
+    final fastest = options.reduce((a, b) => b.travelTimeSeconds < a.travelTimeSeconds ? b : a);
+    final best = fastest.travelTimeSeconds;
     final scheme = Theme.of(context).colorScheme;
     return Row(
       children: [
@@ -2153,19 +2118,21 @@ class _MapScreenState extends State<MapScreen> {
                         style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                       ),
                       Text(formatDistance(o.lengthMeters), style: const TextStyle(fontSize: 13)),
-                      Text(
-                        extra < 60
+                      Opacity(opacity: 0.75, child: Text(
+                        identical(o, fastest)
                             ? tr('le + rapide', 'fastest')
-                            : '+${formatDuration(extra)}',
-                        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
-                      ),
+                            : extra < 60
+                                ? tr('quasi pareil', 'about the same')
+                                : '+${formatDuration(extra)}',
+                        style: const TextStyle(fontSize: 12),
+                      )),
                       if (motorway >= 5)
-                        Text(
+                        Opacity(opacity: 0.75, child: Text(
                           '$motorway % ${tr('autoroute', 'motorway')}',
-                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                          style: const TextStyle(fontSize: 12),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                        ),
+                        )),
                     ],
                   ),
                 ),
@@ -2185,4 +2152,39 @@ class _MapScreenState extends State<MapScreen> {
       child: Padding(padding: const EdgeInsets.all(16), child: child),
     ),
   );
+}
+
+/// North needle (red) and south needle (grey), with an "N".
+class _CompassPainter extends CustomPainter {
+  final bool night;
+  const _CompassPainter({required this.night});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    final r = size.width * 0.32;
+    final north = Path()
+      ..moveTo(c.dx, c.dy - r)
+      ..lineTo(c.dx + r * 0.32, c.dy)
+      ..lineTo(c.dx - r * 0.32, c.dy)
+      ..close();
+    final south = Path()
+      ..moveTo(c.dx, c.dy + r)
+      ..lineTo(c.dx + r * 0.32, c.dy)
+      ..lineTo(c.dx - r * 0.32, c.dy)
+      ..close();
+    canvas.drawPath(north, Paint()..color = const Color(0xFFE53935));
+    canvas.drawPath(south, Paint()..color = night ? const Color(0xFFB0BEC5) : const Color(0xFF90A4AE));
+    final tp = TextPainter(
+      text: TextSpan(
+        text: 'N',
+        style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: night ? Colors.white : Colors.black87),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, Offset(c.dx - tp.width / 2, c.dy - r - tp.height + 1));
+  }
+
+  @override
+  bool shouldRepaint(_CompassPainter old) => old.night != night;
 }
