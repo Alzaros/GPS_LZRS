@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'geo.dart';
+import 'i18n.dart';
 import 'services/routing.dart';
 
 /// Guidance state computed from the position and the route.
@@ -49,17 +50,18 @@ IconData maneuverIcon(String? maneuver) {
     case 'BEAR_LEFT':
     case 'KEEP_LEFT':
     case 'MOTORWAY_EXIT_LEFT':
-    case 'TAKE_EXIT':
       return Icons.turn_slight_left;
     case 'BEAR_RIGHT':
     case 'KEEP_RIGHT':
     case 'MOTORWAY_EXIT_RIGHT':
+    case 'TAKE_EXIT': // exits are on the right in France
       return Icons.turn_slight_right;
     case 'SHARP_LEFT':
       return Icons.turn_sharp_left;
     case 'SHARP_RIGHT':
       return Icons.turn_sharp_right;
     case 'MAKE_UTURN':
+    case 'TRY_MAKE_UTURN':
       return Icons.u_turn_left;
     case 'ROUNDABOUT_LEFT':
     case 'ROUNDABOUT_BACK':
@@ -79,12 +81,12 @@ IconData maneuverIcon(String? maneuver) {
 String trafficLabel(String kind) {
   switch (kind) {
     case 'ROAD_WORK':
-      return 'Travaux';
+      return tr('Travaux', 'Road works');
     case 'ROAD_CLOSURE':
-      return 'Route fermée';
+      return tr('Route fermée', 'Road closed');
     case 'ACCIDENT':
-      return 'Accident';
+      return tr('Accident', 'Accident');
     default:
-      return 'Bouchon';
+      return tr('Bouchon', 'Traffic jam');
   }
 }

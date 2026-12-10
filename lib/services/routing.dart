@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../config.dart';
 import '../geo.dart';
+import '../i18n.dart';
 import 'offline_routing.dart';
 import 'signals.dart';
 import 'traffic_jams.dart';
@@ -68,7 +69,8 @@ class RouteResult {
     required this.traffic,
     this.speedLimits = const [],
     this.motorwayRanges = const [],
-  }) : cumulated = cumulativeDistances(points);
+    List<double>? cumulated,
+  }) : cumulated = cumulated ?? cumulativeDistances(points);
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
 
@@ -121,6 +123,9 @@ enum RouteMode {
 }
 
 class RoutingService {
+  /// A request that hangs (dead zone) must not block rerouting for minutes.
+  static const requestTimeout = Duration(seconds: 20);
+
   final http.Client _client;
   final SignalsService? _signals;
   final OfflineRouter? _offline;
@@ -327,12 +332,12 @@ class RoutingService {
       'traffic': ['true'],
       'sectionType': ['motorway', 'traffic', 'toll', 'speedLimit'],
       'instructionsType': ['text'],
-      'language': ['fr-FR'],
+      'language': [L10n.tomtomLanguage],
     });
     final res = await _client
         .post(uri, headers: {'Content-Type': 'application/json'}, body: body)
         .timeout(Config.httpTimeout);
-    if (res.statusCode != 200) throw RoutingException('Reconstruction impossible (${res.statusCode}).');
+    if (res.statusCode != 200) throw RoutingException('Route reconstruction failed (${res.statusCode}).');
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
   }
 
@@ -378,7 +383,7 @@ class RoutingService {
       List<String> extraAvoid = const [],
       int alternatives = 0}) async {
     if (Config.tomtomKey.isEmpty) {
-      throw RoutingException('Clé TomTom manquante dans ce build.');
+      throw RoutingException(tr('Clé TomTom manquante dans ce build.', 'TomTom key missing in this build.'));
     }
     final locations = '${from.lat},${from.lon}:${to.lat},${to.lon}';
     final avoid = ['unpavedRoads', ...extraAvoid];
@@ -396,7 +401,7 @@ class RoutingService {
       ...common,
       'traffic': ['true'],
       'instructionsType': ['text'],
-      'language': ['fr-FR'],
+      'language': [L10n.tomtomLanguage],
     });
     var res = await _client.get(classic).timeout(Config.httpTimeout);
 
@@ -410,14 +415,14 @@ class RoutingService {
       res = await _client.get(orbis).timeout(Config.httpTimeout);
     }
     if (res.statusCode != 200) {
-      throw RoutingException('Calcul impossible (${res.statusCode}).');
+      throw RoutingException(tr('Calcul impossible (${res.statusCode}).', 'Route calculation failed (${res.statusCode}).'));
     }
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, label);
   }
 
   List<RouteResult> _parse(Map<String, dynamic> json, String label) {
     final routes = json['routes'] as List? ?? const [];
-    if (routes.isEmpty) throw RoutingException('Aucun trajet trouvé.');
+    if (routes.isEmpty) throw RoutingException(tr('Aucun trajet trouvé.', 'No route found.'));
     final parsed = [for (final r in routes) _parseRoute(r as Map<String, dynamic>, label)]
       ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
     return parsed;
@@ -488,6 +493,7 @@ class RoutingService {
       traffic: traffic,
       speedLimits: speedLimits,
       motorwayRanges: motorwayRanges,
+      cumulated: cumulated,
     );
   }
 }

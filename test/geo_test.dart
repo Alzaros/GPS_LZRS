@@ -24,6 +24,7 @@ void main() {
   test('formatting', () {
     expect(formatDistance(842), '840 m');
     expect(formatDistance(2345), '2,3 km');
+    expect(formatDistance(996), '1,0 km');
     expect(formatDuration(3720), '1 h 02');
   });
 

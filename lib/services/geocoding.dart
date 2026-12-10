@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../geo.dart';
+import '../i18n.dart';
 
 class Place {
   final String name;
@@ -24,12 +25,12 @@ class GeocodingService {
     if (query.trim().length < 3) return const [];
     final uri = Uri.https('photon.komoot.io', '/api/', {
       'q': query,
-      'lang': 'fr',
+      'lang': L10n.lang,
       'limit': '6',
       if (near != null) 'lat': near.lat.toString(),
       if (near != null) 'lon': near.lon.toString(),
     });
-    final res = await _client.get(uri);
+    final res = await _client.get(uri).timeout(const Duration(seconds: 10));
     if (res.statusCode != 200) return const [];
     final json = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
     return [
@@ -42,7 +43,7 @@ class GeocodingService {
     final p = f['properties'] as Map<String, dynamic>;
     final c = (f['geometry'] as Map)['coordinates'] as List;
     final street = [p['housenumber'], p['street']].whereType<String>().join(' ');
-    final name = (p['name'] as String?) ?? (street.isNotEmpty ? street : 'Lieu');
+    final name = (p['name'] as String?) ?? (street.isNotEmpty ? street : tr('Lieu', 'Place'));
     final subtitle = [
       if (p['name'] != null && street.isNotEmpty) street,
       [p['postcode'], p['city']].whereType<String>().join(' '),

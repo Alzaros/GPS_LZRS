@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'i18n.dart';
+
 class LatLon {
   final double lat;
   final double lon;
@@ -79,8 +81,13 @@ List<double> cumulativeDistances(List<LatLon> line) {
 }
 
 String formatDistance(double meters) {
-  if (meters < 1000) return '${(meters / 10).round() * 10} m';
-  if (meters < 10000) return '${(meters / 1000).toStringAsFixed(1).replaceAll('.', ',')} km';
+  // Round first so 996 m shows "1,0 km" rather than "1000 m".
+  final rounded = (meters / 10).round() * 10;
+  if (rounded < 1000) return '$rounded m';
+  if (meters < 10000) {
+    final km = (meters / 1000).toStringAsFixed(1);
+    return '${L10n.en ? km : km.replaceAll('.', ',')} km';
+  }
   return '${(meters / 1000).round()} km';
 }
 

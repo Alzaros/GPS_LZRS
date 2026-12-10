@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:valhalla_router/valhalla_router.dart';
 
 import '../geo.dart';
+import '../i18n.dart';
 import 'routing.dart';
 
 /// Costing preferences sent to the on-device engine.
@@ -105,7 +106,7 @@ class OfflineRouter {
           },
         },
         if (p.alternates > 0) 'alternates': p.alternates,
-        'language': 'fr-FR',
+        'language': L10n.tomtomLanguage,
         'units': 'kilometers',
       };
 
