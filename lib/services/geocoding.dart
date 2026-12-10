@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../config.dart';
+import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
 
@@ -29,6 +30,7 @@ class GeocodingService {
   Future<List<Place>> search(String query, {LatLon? near}) async {
     final q = query.trim();
     if (q.length < 3) return const [];
+    if (Demo.enabled) return Demo.search(q, near);
     if (Config.tomtomKey.isNotEmpty) {
       try {
         final r = await searchTomTom(q, near: near);

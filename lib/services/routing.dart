@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../config.dart';
+import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
 import 'offline_routing.dart';
@@ -167,6 +168,7 @@ class RoutingService {
     required int maxDetourMinutes,
     bool alternatives = false,
   }) async {
+    if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives);
     final offline = _offline;
     if (offline != null && await offline.isAvailable()) {
       try {

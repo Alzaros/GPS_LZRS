@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'config.dart';
+import 'demo.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'navigation.dart';
@@ -32,7 +33,10 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  final _routing = RoutingService(null, SignalsService(), OfflineRouter(), TrafficJamsService());
+  final _routing = RoutingService(
+      null, SignalsService(), Demo.enabled ? null : OfflineRouter(), TrafficJamsService());
+  DemoDriver? _demoDriver;
+  Timer? _demoTimer;
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();
@@ -141,6 +145,7 @@ class _MapScreenState extends State<MapScreen> {
     _positionSub?.cancel();
     _rerouteTimer?.cancel();
     _nightTimer?.cancel();
+    _demoTimer?.cancel();
     _debounce?.cancel();
     _wifiSub?.cancel();
     _beepPlayer.dispose();
@@ -172,6 +177,7 @@ class _MapScreenState extends State<MapScreen> {
     _searchFocus.addListener(() {
       if (mounted) setState(() {});
     });
+    if (Demo.enabled) return; // no downloads in the web preview
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
       if (wifi) _runOfflineAuto();
@@ -181,6 +187,10 @@ class _MapScreenState extends State<MapScreen> {
   // ---------------------------------------------------------------- Position
 
   Future<void> _startLocation() async {
+    if (Demo.enabled) {
+      _startDemoLocation();
+      return;
+    }
     var perm = await Geolocator.checkPermission();
     if (perm == LocationPermission.denied) {
       perm = await Geolocator.requestPermission();
@@ -206,6 +216,56 @@ class _MapScreenState extends State<MapScreen> {
         showBackgroundLocationIndicator: true,
       ),
     ).listen(_onPosition);
+  }
+
+  /// Web preview: the car starts in Bordeaux and drives along the route.
+  void _startDemoLocation() {
+    var pos = Demo.start;
+    var heading = 0.0;
+    void emit(double speedMs) => _onPosition(Position(
+          latitude: pos.lat,
+          longitude: pos.lon,
+          timestamp: DateTime.now(),
+          accuracy: 5,
+          altitude: 0,
+          altitudeAccuracy: 0,
+          heading: heading,
+          headingAccuracy: 0,
+          speed: speedMs,
+          speedAccuracy: 0,
+        ));
+    WidgetsBinding.instance.addPostFrameCallback((_) => emit(0));
+    _demoTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final d = _demoDriver;
+      if (!_navigating || d == null) return;
+      (pos, heading) = d.step(1);
+      emit(Demo.speedMs);
+      _drawDemoCar();
+      if (_following) {
+        _map?.animateCamera(
+          CameraUpdate.newCameraPosition(
+            CameraPosition(target: LatLng(pos.lat, pos.lon), zoom: _autoZoom ?? 16, bearing: heading),
+          ),
+          duration: const Duration(milliseconds: 900),
+        );
+      }
+    });
+  }
+
+  /// The blue dot, drawn by hand in the preview (no GPS puck on the web).
+  Future<void> _drawDemoCar() async {
+    final p = _position;
+    if (!Demo.enabled || p == null || !_styleReady) return;
+    await _map?.setGeoJsonSource('demo-car', {
+      'type': 'FeatureCollection',
+      'features': [
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {'type': 'Point', 'coordinates': [p.lon, p.lat]},
+        },
+      ],
+    });
   }
 
   void _onPosition(Position p) {
@@ -278,6 +338,20 @@ class _MapScreenState extends State<MapScreen> {
         lineJoin: 'round',
       ),
     );
+    if (Demo.enabled) {
+      await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
+      await map.addCircleLayer(
+        'demo-car',
+        'demo-car-layer',
+        const CircleLayerProperties(
+          circleRadius: 9,
+          circleColor: '#1A73E8',
+          circleStrokeColor: '#FFFFFF',
+          circleStrokeWidth: 3,
+        ),
+      );
+      await _drawDemoCar();
+    }
     await _drawRoute();
   }
 
@@ -444,7 +518,8 @@ class _MapScreenState extends State<MapScreen> {
     // driving, keep the original suggestion (exiting makes the app reroute).
     if (!_navigating) _computeTollPlan();
     // Danger zones are computed in the background (camera list may download once).
-    _dangerZones.zonesFor(plan.chosen).then((z) {
+    (Demo.enabled ? Future.value(Demo.zones(plan.chosen)) : _dangerZones.zonesFor(plan.chosen))
+        .then((z) {
       if (mounted && identical(_plan, plan)) setState(() => _zones = z);
     });
     await _drawRoute();
@@ -491,6 +566,7 @@ class _MapScreenState extends State<MapScreen> {
     // Map turns with the direction of travel (course from GPS), heading-up.
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
     _autoZoom = null;
+    if (Demo.enabled && _plan != null) _demoDriver = DemoDriver(_plan!.chosen);
     final every = _mode == RouteMode.fast
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
@@ -575,6 +651,8 @@ class _MapScreenState extends State<MapScreen> {
   /// refreshed silently with the latest traffic.
   Future<void> _reroute({bool force = false}) async {
     if (_rerouting || !_navigating) return;
+    // Preview: the simulated car follows its route; only a mode change reroutes.
+    if (Demo.enabled && !force) return;
     final from = _position, to = _destination;
     if (from == null || to == null) return;
     _rerouting = true;
@@ -1234,7 +1312,9 @@ class _MapScreenState extends State<MapScreen> {
               key: ValueKey(
                 _night,
               ), // reload the style when switching day/night
-              styleString: _night ? Config.styleNight : Config.styleDay,
+              styleString: Demo.enabled
+                  ? Demo.style(_night)
+                  : (_night ? Config.styleNight : Config.styleDay),
               // The map is rebuilt on every day/night switch (possibly while
               // driving), so start from the current position, not a fixed
               // point, and keep following the car when navigating.
@@ -1247,7 +1327,7 @@ class _MapScreenState extends State<MapScreen> {
               // Compass below the search bar / guidance banner, not under it.
               compassViewPosition: CompassViewPosition.topRight,
               compassViewMargins: const Point(16, 150),
-              myLocationEnabled: true,
+              myLocationEnabled: !Demo.enabled,
               myLocationRenderMode: MyLocationRenderMode.gps,
               myLocationTrackingMode: _navigating && _following
                   ? MyLocationTrackingMode.trackingGps
