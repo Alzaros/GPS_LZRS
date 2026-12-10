@@ -58,6 +58,12 @@ class RouteResult {
   /// false for a TomTom route.
   bool ownEngine = false;
 
+  /// False when [travelTimeSeconds] ignores live traffic (engine route that
+  /// TomTom could not reconstruct). Such a time must not be compared with
+  /// live-traffic times. [trafficIssue] says why, for display.
+  bool liveTraffic = true;
+  String? trafficIssue;
+
   RouteResult({
     required this.label,
     required this.points,
@@ -170,9 +176,18 @@ class RoutingService {
   }) async {
     if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives);
     final offline = _offline;
+    RoutePlan? noTraffic;
     if (offline != null && await offline.isAvailable()) {
       try {
-        return await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives);
+        final own = await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives);
+        // Alban wants live-traffic times only: an engine route TomTom could
+        // not put traffic on is kept for offline use, TomTom is tried first.
+        // The other choices offered must have live traffic too.
+        if (own.chosen.liveTraffic) {
+          return RoutePlan(own.chosen, own.fastest,
+              own.alternatives.where((r) => r.liveTraffic).toList());
+        }
+        noTraffic = own;
       } on OfflineUnavailable {
         // Outside the installed region: TomTom below.
       } catch (e, st) {
@@ -180,6 +195,16 @@ class RoutingService {
         debugPrint('Own engine failed, TomTom fallback: $e\n$st');
       }
     }
+    if (noTraffic == null) return _planTomTom(from, to, mode, maxDetourMinutes, alternatives);
+    try {
+      return await _planTomTom(from, to, mode, maxDetourMinutes, alternatives);
+    } catch (_) {
+      return noTraffic; // TomTom unreachable: our route with legal-speed times
+    }
+  }
+
+  Future<RoutePlan> _planTomTom(
+      LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes, bool alternatives) async {
     if (mode == RouteMode.normal) {
       final routes = await _routes(from, to,
           label: 'Normal', routeType: 'eco', alternatives: alternatives ? 2 : 0);
@@ -329,29 +354,40 @@ class RoutingService {
   /// [own] is returned unchanged with legal-speed times.
   Future<RouteResult> _withTraffic(RouteResult own) async {
     own.ownEngine = true;
-    if (Config.tomtomKey.isEmpty || own.points.length < 2) return own;
+    own.liveTraffic = false;
+    if (Config.tomtomKey.isEmpty) {
+      own.trafficIssue = 'no key';
+      return own;
+    }
+    if (own.points.length < 2) return own;
     try {
       final r = await _reconstruct(own);
-      // A reconstruction that drifts from our roads is not trusted.
-      if ((r.lengthMeters - own.lengthMeters).abs() > own.lengthMeters * 0.05 + 200) return own;
-      r.ownEngine = true;
-      if (r.speedLimits.isEmpty && own.speedLimits.isNotEmpty) {
-        return RouteResult(
-          label: r.label,
-          points: r.points,
-          travelTimeSeconds: r.travelTimeSeconds,
-          trafficDelaySeconds: r.trafficDelaySeconds,
-          lengthMeters: r.lengthMeters,
-          motorwayMeters: r.motorwayMeters,
-          hasToll: r.hasToll,
-          maneuvers: r.maneuvers.isEmpty ? own.maneuvers : r.maneuvers,
-          traffic: r.traffic,
-          speedLimits: own.speedLimits,
-          motorwayRanges: r.motorwayRanges,
-        )..ownEngine = true;
+      // A reconstruction that drifts far from our roads is not trusted.
+      if ((r.lengthMeters - own.lengthMeters).abs() > own.lengthMeters * 0.10 + 300) {
+        own.trafficIssue = 'reconstruction ${(r.lengthMeters / 1000).toStringAsFixed(1)} km '
+            'vs ${(own.lengthMeters / 1000).toStringAsFixed(1)} km';
+        return own;
       }
-      return r;
-    } catch (_) {
+      final out = r.speedLimits.isEmpty && own.speedLimits.isNotEmpty
+          ? RouteResult(
+              label: r.label,
+              points: r.points,
+              travelTimeSeconds: r.travelTimeSeconds,
+              trafficDelaySeconds: r.trafficDelaySeconds,
+              lengthMeters: r.lengthMeters,
+              motorwayMeters: r.motorwayMeters,
+              hasToll: r.hasToll,
+              maneuvers: r.maneuvers.isEmpty ? own.maneuvers : r.maneuvers,
+              traffic: r.traffic,
+              speedLimits: own.speedLimits,
+              motorwayRanges: r.motorwayRanges,
+            )
+          : r;
+      return out
+        ..ownEngine = true
+        ..liveTraffic = true;
+    } catch (e) {
+      own.trafficIssue = '$e';
       return own;
     }
   }
@@ -373,10 +409,18 @@ class RoutingService {
       'instructionsType': ['text'],
       'language': [L10n.tomtomLanguage],
     });
-    final res = await _client
-        .post(uri, headers: {'Content-Type': 'application/json'}, body: body)
-        .timeout(Config.httpTimeout);
-    if (res.statusCode != 200) throw RoutingException('Route reconstruction failed (${res.statusCode}).');
+    const headers = {'Content-Type': 'application/json'};
+    var res = await _client.post(uri, headers: headers, body: body).timeout(Config.httpTimeout);
+    // Same fallback as _routes: some keys only have the Orbis API.
+    if (res.statusCode == 403 || res.statusCode == 404) {
+      final orbis = Uri.https('api.tomtom.com', '/maps/orbis/routing/calculateRoute/$locations/json', {
+        ...uri.queryParametersAll,
+        'apiVersion': ['2'],
+        'traffic': ['live'],
+      });
+      res = await _client.post(orbis, headers: headers, body: body).timeout(Config.httpTimeout);
+    }
+    if (res.statusCode != 200) throw RoutingException('Route reconstruction failed (HTTP ${res.statusCode}).');
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
   }
 
@@ -384,7 +428,10 @@ class RoutingService {
   /// jams counted double, see [jamAwareSeconds]) plus a small
   /// penalty per traffic light and stop sign, so a route that is 1 min
   /// shorter on paper but crosses many lights loses to a smoother one.
-  Future<RouteResult> _pickFastest(List<RouteResult> routes) async {
+  Future<RouteResult> _pickFastest(List<RouteResult> all) async {
+    // A legal-speed time (no traffic) would beat any jammed live time unfairly.
+    final live = all.where((r) => r.liveTraffic).toList();
+    final routes = live.isEmpty ? all : live;
     routes.sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)));
     final signals = _signals;
     if (signals == null || routes.length < 2) return routes.first;

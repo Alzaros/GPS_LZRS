@@ -173,7 +173,7 @@ class OfflineRouter {
       }
     }
 
-    return RouteResult(
+    final result = RouteResult(
       label: label,
       points: points,
       travelTimeSeconds: (summary['time'] as num).round(),
@@ -186,6 +186,9 @@ class OfflineRouter {
       speedLimits: speedLimits,
       motorwayRanges: motorwayRanges,
     );
+    return result
+      ..ownEngine = true
+      ..liveTraffic = false;
   }
 
   static void _extend(List<(double, double)> ranges, double start, double end) {
