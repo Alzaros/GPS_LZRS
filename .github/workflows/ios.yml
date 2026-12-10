@@ -39,16 +39,16 @@ jobs:
 
       - name: Check TomTom key
         env:
-          TOMTOM_KEY: ${{ secrets.TOMTOM_KEY }}
+          TOMTOM_KEY: ${{ secrets.TOMTOMSECRET || secrets.TOMTOM_KEY }}
         run: |
           if [ -z "$TOMTOM_KEY" ]; then
-            echo "::error::Missing TOMTOM_KEY repository secret"
+            echo "::error::Missing TOMTOMSECRET repository secret"
             exit 1
           fi
 
       - name: Build iOS (no codesign)
         env:
-          TOMTOM_KEY: ${{ secrets.TOMTOM_KEY }}
+          TOMTOM_KEY: ${{ secrets.TOMTOMSECRET || secrets.TOMTOM_KEY }}
         run: flutter build ios --release --no-codesign --dart-define=TOMTOM_KEY="$TOMTOM_KEY"
 
       - name: Package .ipa
