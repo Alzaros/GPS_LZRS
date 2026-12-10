@@ -61,11 +61,16 @@ Tariffs change every year on 1 February (ASF also updated its grid on
   A85. Not yet included: the cross table between A7/A9 and A61/A62 and the
   rectangular A71/A89/A10/A19 tables.
 - Cofiroute, Escota, Sanef, SAPN and the other operators are not included yet.
-- Station coordinates come from OpenStreetMap: `tool/tolls/locate_stations.py`
-  (or the manual "Locate toll stations" workflow) matches exits by number on
-  the network's motorways, other stations by name against motorway junctions
-  and toll booths. Each station then has `lat`, `lon` and `match`
-  (`exit_ref`, `name`, `none`, or `..._check` when it needs a manual look); see `LOCATE_REPORT.txt` for what is missing.
+- Station coordinates (Nouvelle-Aquitaine networks only: A10/A83/A837,
+  A62/A64/A65/A20, A63, A89) come from OpenStreetMap.
+  `tool/tolls/osm_snapshot.py` (run by the data-only "Toll OSM snapshot"
+  workflow) saves the junctions and toll booths of the area to
+  `tool/tolls/osm_snapshot_na.json`; `tool/tolls/verify_stations.py` then
+  matches each station by its exit number on its own motorway (index ranges
+  in `SEGMENTS`) and name, and checks that straight-line distances agree with
+  the prices. `match` is `verified` (has `lat`/`lon`) or `none` (no position,
+  never guessed). Per-station evidence: `VERIFY_REPORT.md`. Stations of the
+  other networks and of APRR/AREA have no position.
 - The APRR CSV of February 2026 splits station names that contain a space;
   the script rebuilds them (see `repair_aprr_rows`).
 

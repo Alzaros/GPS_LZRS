@@ -55,6 +55,9 @@ ASF_NAME_FIXES = {
     ('a7-a8-a9-a46-a54-a709', 0): 'Bifurcation A46S/A43 (vers A43 ou A46)',
     ('a7-a8-a9-a46-a54-a709', 7): 'Bifurcation A46S/A7/A47 (vers Lyon ou St-Étienne)',
     ('a7-a8-a9-a46-a54-a709', 13): 'Auberives (accès nord/sud uniquement)',
+    ('a9-a61-a62-a66-a75-a709', 17): 'Péage du Perthus',
+    ('a9-a61-a62-a66-a75-a709', 19): 'Frontière Espagnole',
+    ('a72-a89', 12): 'Tarare est',
 }
 
 # Prices read on the PDF by eye, used to check the extraction.
