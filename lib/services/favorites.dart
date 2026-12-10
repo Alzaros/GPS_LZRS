@@ -79,7 +79,7 @@ class SettingsStore {
   Future<int> detourMinutes(int fallback) async => (await _p).getInt('detour_min') ?? fallback;
   Future<void> setDetourMinutes(int v) async => (await _p).setInt('detour_min', v);
 
-  /// Map theme: 'auto' (night from 7 pm to 7 am), 'light' or 'dark'.
+  /// Map theme: 'auto' (dark between sunset and sunrise), 'light' or 'dark'.
   Future<String> themeMode() async => (await _p).getString('theme_mode') ?? 'auto';
   Future<void> setThemeMode(String v) async => (await _p).setString('theme_mode', v);
 

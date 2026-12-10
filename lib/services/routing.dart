@@ -62,7 +62,8 @@ class RouteResult {
     required this.traffic,
     this.speedLimits = const [],
     this.motorwayRanges = const [],
-  }) : cumulated = cumulativeDistances(points);
+    List<double>? cumulated,
+  }) : cumulated = cumulated ?? cumulativeDistances(points);
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
 
@@ -115,6 +116,9 @@ enum RouteMode {
 }
 
 class RoutingService {
+  /// A request that hangs (dead zone) must not block rerouting for minutes.
+  static const requestTimeout = Duration(seconds: 20);
+
   final http.Client _client;
   final SignalsService? _signals;
   RoutingService([http.Client? client, SignalsService? signals])
@@ -222,7 +226,7 @@ class RoutingService {
       'instructionsType': ['text'],
       'language': [L10n.tomtomLanguage],
     });
-    var res = await _client.get(classic);
+    var res = await _client.get(classic).timeout(requestTimeout);
 
     // 2) Fall back to the Orbis API if the key only has access to it.
     if (res.statusCode == 403 || res.statusCode == 404) {
@@ -231,7 +235,7 @@ class RoutingService {
         'apiVersion': ['2'],
         'traffic': ['live'],
       });
-      res = await _client.get(orbis);
+      res = await _client.get(orbis).timeout(requestTimeout);
     }
     if (res.statusCode != 200) {
       throw RoutingException(tr('Calcul impossible (${res.statusCode}).', 'Route calculation failed (${res.statusCode}).'));
@@ -312,6 +316,7 @@ class RoutingService {
       traffic: traffic,
       speedLimits: speedLimits,
       motorwayRanges: motorwayRanges,
+      cumulated: cumulated,
     );
   }
 }

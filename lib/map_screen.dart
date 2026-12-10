@@ -88,15 +88,22 @@ class _MapScreenState extends State<MapScreen> {
 
   // Navigation
   bool _navigating = false;
+  // False once the driver pans the map while navigating: the camera stops
+  // following the car until "Recentrer" is tapped.
+  bool _following = true;
   GuidanceState? _guidance;
   Timer? _rerouteTimer;
   int _offRouteCount = 0;
   bool _rerouting = false;
-  final Set<int> _alerted = {};
+  // Alerts already given, keyed by distance to the destination (m) so they
+  // survive the periodic traffic refresh, which recomputes the route from
+  // the current position and shifts every along-route offset.
+  final List<double> _alertedJams = [];
   List<DangerZone> _zones = const [];
-  final Set<int> _zoneAlerted = {};
+  final List<double> _alertedZones = [];
   bool _inZone = false;
   String? _alertText;
+  Timer? _alertTimer;
   RoutePlan?
   _proposal; // faster route found while driving, waiting for the user
   Timer? _proposalTimer;
@@ -118,7 +125,7 @@ class _MapScreenState extends State<MapScreen> {
     _startLocation();
     // Automatic day/night switch.
     _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      final n = Config.isNight(DateTime.now());
+      final n = Config.isNight(DateTime.now(), _position);
       if (n != _autoNight) setState(() => _autoNight = n);
     });
   }
@@ -132,6 +139,7 @@ class _MapScreenState extends State<MapScreen> {
     _wifiSub?.cancel();
     _beepPlayer.dispose();
     _proposalTimer?.cancel();
+    _alertTimer?.cancel();
     _searchCtrl.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -324,8 +332,12 @@ class _MapScreenState extends State<MapScreen> {
   void _onSearchChanged(String q) {
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 350), () async {
-      final res = await _geocoding.search(q, near: _position);
-      if (mounted && _searchCtrl.text == q) setState(() => _results = res);
+      try {
+        final res = await _geocoding.search(q, near: _position);
+        if (mounted && _searchCtrl.text == q) setState(() => _results = res);
+      } catch (_) {
+        // offline or Photon down: keep the previous results
+      }
     });
   }
 
@@ -371,11 +383,15 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  Future<void> _applyPlan(RoutePlan plan, {bool fit = false}) async {
+  /// [keepAlerts]: the new plan is the same road as before (traffic
+  /// refresh), so jams and danger zones already announced stay silent.
+  Future<void> _applyPlan(RoutePlan plan, {bool fit = false, bool keepAlerts = false}) async {
     setState(() {
       _plan = plan;
-      _alerted.clear();
-      _zoneAlerted.clear();
+      if (!keepAlerts) {
+        _alertedJams.clear();
+        _alertedZones.clear();
+      }
       _zones = const [];
     });
     // Recompute the toll split when the route changes before departure; while
@@ -403,6 +419,7 @@ class _MapScreenState extends State<MapScreen> {
   void _startNavigation() {
     setState(() {
       _navigating = true;
+      _following = true;
       _offRouteCount = 0;
       _navStart = DateTime.now();
       _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
@@ -430,6 +447,8 @@ class _MapScreenState extends State<MapScreen> {
       _inZone = false;
       _proposal = null;
     });
+    _proposalTimer?.cancel();
+    _alertTimer?.cancel();
     _drawRoute();
   }
 
@@ -513,7 +532,9 @@ class _MapScreenState extends State<MapScreen> {
           remaining > 0 &&
           (plan.chosen.lengthMeters - remaining).abs() / remaining < 0.03;
       if (force || current == null || sameRoute || saving < 60) {
-        if (force || sameRoute || current == null) await _applyPlan(plan);
+        if (force || sameRoute || current == null) {
+          await _applyPlan(plan, keepAlerts: sameRoute && !force);
+        }
         return;
       }
       _proposalTimer?.cancel();
@@ -574,39 +595,55 @@ class _MapScreenState extends State<MapScreen> {
 
   /// Sound alert when approaching a reported slowdown on the route.
   void _checkAlerts(GuidanceState g, RouteResult route) {
-    for (var i = 0; i < route.traffic.length; i++) {
-      final t = route.traffic[i];
+    final total = route.cumulated.isEmpty ? 0.0 : route.cumulated.last;
+    for (final t in route.traffic) {
       final ahead = t.startMeters - g.alongMeters;
-      if (ahead > 0 && ahead < 1500 && !_alerted.contains(i)) {
-        _alerted.add(i);
-        _beep();
-        final delay = t.delaySeconds > 60
-            ? ' (+${formatDuration(t.delaySeconds)})'
-            : '';
-        setState(
-          () => _alertText =
-              '${trafficLabel(t.kind)} ${tr('dans', 'in')} ${formatDistance(ahead)}$delay',
-        );
-        Timer(const Duration(seconds: 12), () {
-          if (mounted) setState(() => _alertText = null);
-        });
-      }
+      if (ahead <= 0 || ahead >= 1500) continue;
+      if (!_markAlerted(_alertedJams, total - t.startMeters)) continue;
+      _beep();
+      final delay = t.delaySeconds > 60
+          ? ' (+${formatDuration(t.delaySeconds)})'
+          : '';
+      _showAlert(
+        '${trafficLabel(t.kind)} ${tr('dans', 'in')} ${formatDistance(ahead)}$delay',
+        const Duration(seconds: 12),
+      );
     }
   }
 
   /// Legal danger-zone alert: one beep when entering a zone, plus a banner
   /// while inside it. The camera position is never given.
   void _checkDangerZones(GuidanceState g) {
+    final route = _plan?.chosen;
+    if (route == null || route.cumulated.isEmpty) return;
+    final total = route.cumulated.last;
     var inside = false;
-    for (var i = 0; i < _zones.length; i++) {
-      final z = _zones[i];
+    for (final z in _zones) {
       if (g.alongMeters >= z.startMeters - 100 &&
           g.alongMeters <= z.endMeters) {
         inside = true;
-        if (_zoneAlerted.add(i)) _beep();
+        if (_markAlerted(_alertedZones, total - z.endMeters)) _beep();
       }
     }
     if (inside != _inZone) setState(() => _inZone = inside);
+  }
+
+  /// Records an alert at [toDestination] meters from the destination.
+  /// Returns false when one was already given within 300 m of it.
+  bool _markAlerted(List<double> given, double toDestination) {
+    if (given.any((d) => (d - toDestination).abs() < 300)) return false;
+    given.add(toDestination);
+    return true;
+  }
+
+  /// Shows [text] in the red banner for [duration]. A newer alert replaces
+  /// the current one and gets its full display time.
+  void _showAlert(String text, Duration duration) {
+    _alertTimer?.cancel();
+    setState(() => _alertText = text);
+    _alertTimer = Timer(duration, () {
+      if (mounted) setState(() => _alertText = null);
+    });
   }
 
   void _beep() {
@@ -619,6 +656,7 @@ class _MapScreenState extends State<MapScreen> {
 
   /// Zooms out at speed (motorway) and in at low speed (town), like Waze.
   void _updateAutoZoom() {
+    if (!_following) return; // the driver is looking around the map
     final kmh = _speedKmh ?? 0;
     final zoom = kmh > 100
         ? 13.0
@@ -718,6 +756,28 @@ class _MapScreenState extends State<MapScreen> {
         child: const Icon(Icons.report_problem_outlined),
       ),
     );
+  }
+
+  /// Shown once the driver has moved the map while navigating: follows the
+  /// car again, heading-up, with the speed-based zoom.
+  Widget _buildRecenterButton() {
+    return Positioned(
+      right: 16,
+      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + 72,
+      child: FloatingActionButton.extended(
+        heroTag: 'recenter',
+        onPressed: _recenter,
+        icon: const Icon(Icons.navigation),
+        label: Text(tr('Recentrer', 'Re-centre')),
+      ),
+    );
+  }
+
+  void _recenter() {
+    setState(() => _following = true);
+    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
+    _autoZoom = null;
+    _updateAutoZoom();
   }
 
   // ---------------------------------------------------------------- Favourites
@@ -844,11 +904,11 @@ class _MapScreenState extends State<MapScreen> {
       if (distanceMeters(pos, s.position) < 1500) {
         _tollAlerted.add(s.index);
         _beep();
-        setState(() => _alertText = tr('Péage malin : sors à ${s.name}, paie et reprends un ticket',
-            'Toll saver: exit at ${s.name}, pay and take a new ticket'));
-        Timer(const Duration(seconds: 20), () {
-          if (mounted) setState(() => _alertText = null);
-        });
+        _showAlert(
+          tr('Péage malin : sors à ${s.name}, paie et reprends un ticket',
+              'Toll saver: exit at ${s.name}, pay and take a new ticket'),
+          const Duration(seconds: 20),
+        );
       }
     }
   }
@@ -1101,12 +1161,23 @@ class _MapScreenState extends State<MapScreen> {
                 _night,
               ), // reload the style when switching day/night
               styleString: _night ? Config.styleNight : Config.styleDay,
-              initialCameraPosition: const CameraPosition(
-                target: LatLng(46.32, -0.46),
-                zoom: 8,
+              // The map is rebuilt on every day/night switch (possibly while
+              // driving), so start from the current position, not a fixed
+              // point, and keep following the car when navigating.
+              initialCameraPosition: CameraPosition(
+                target: _position == null
+                    ? LatLng(Config.defaultPosition.lat, Config.defaultPosition.lon)
+                    : LatLng(_position!.lat, _position!.lon),
+                zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
               myLocationEnabled: true,
               myLocationRenderMode: MyLocationRenderMode.gps,
+              myLocationTrackingMode: _navigating && _following
+                  ? MyLocationTrackingMode.trackingGps
+                  : MyLocationTrackingMode.none,
+              onCameraTrackingDismissed: () {
+                if (_navigating && _following) setState(() => _following = false);
+              },
               trackCameraPosition: false,
               onMapCreated: (c) {
                 _map = c;
@@ -1156,6 +1227,7 @@ class _MapScreenState extends State<MapScreen> {
               ),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildReportButton(),
+            if (_navigating && !_following) _buildRecenterButton(),
             if (_offlineStatus != null)
               Positioned(
                 left: 24,

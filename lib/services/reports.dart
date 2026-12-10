@@ -81,7 +81,7 @@ class ProblemReport {
   }
 }
 
-/// Keeps every point at most [maxPoints] long, always keeping both ends.
+/// Keeps at most [maxPoints] evenly spaced points, always keeping both ends.
 List<LatLon> simplifyRoute(List<LatLon> points, {int maxPoints = 300}) {
   if (points.length <= maxPoints) return List.of(points);
   final step = (points.length - 1) / (maxPoints - 1);
