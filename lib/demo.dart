@@ -98,7 +98,8 @@ class Demo {
   }
 
   /// Three plausible routes: a direct one and two that bend to each side.
-  static RoutePlan plan(LatLon from, LatLon to, RouteMode mode, {bool alternatives = true}) {
+  static RoutePlan plan(LatLon from, LatLon to, RouteMode mode,
+      {bool alternatives = true, RouteAvoid avoid = const RouteAvoid()}) {
     final direct = distanceMeters(from, to);
     // Mode decides how fast and how "motorway" each variant is.
     final variants = <(double bend, double kmh, double motorway, String label)>[
@@ -108,7 +109,7 @@ class Demo {
     ];
     final routes = [
       for (final v in variants)
-        _route(from, to, bend: v.$1, kmh: v.$2, motorwayShare: direct > 15000 ? v.$3 : 0, label: v.$4),
+        _route(from, to, bend: v.$1, kmh: v.$2, motorwayShare: direct > 15000 && !avoid.motorways ? v.$3 : 0, label: v.$4),
     ];
     routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
     final chosen = mode == RouteMode.chill
@@ -172,7 +173,7 @@ class Demo {
       motorwayMeters: length * motorwayShare,
       hasToll: false,
       maneuvers: maneuvers,
-      traffic: label == 'A' ? [TrafficSection(length * 0.45, 180, 'JAM')] : const [],
+      traffic: label == 'A' ? [TrafficSection(length * 0.45, 180, 'JAM', length * 0.55)] : const [],
       speedLimits: [
         SpeedLimitSection(0, length * 0.3, 50),
         if (motorwayShare > 0) SpeedLimitSection(mwStart, mwEnd, 110),
