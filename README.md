@@ -18,10 +18,11 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Offline map**: download the map around a route (day and night styles, zoom 5 to 14) for areas without mobile data. Routing and traffic still need a connection.
 - **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point.
 
+- **Danger zones**: legal speed-camera zones from the official fixed camera list (Ministère de l'Intérieur, data.gouv.fr, refreshed weekly, cached offline): 4 km on motorways, 300 m in town, 2 km elsewhere, with the camera at a random place inside. One beep on entry and a banner while inside. Exact camera positions are never shown.
+
 ## Planned
 
 - Toll saver option: suggest up to 3 exit/re-entry points when it saves at least 2 EUR (APRR/AREA open data first, then Vinci and Sanef).
-- Legal "danger zone" alerts from the official speed camera list (data.gouv.fr), never exact positions.
 - Self-hosted routing (GraphHopper or Valhalla) with a custom profile.
 - CarPlay (requires a paid Apple developer account and an Apple entitlement).
 

@@ -12,6 +12,7 @@ import 'navigation.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/routing.dart';
+import 'services/danger_zones.dart';
 import 'services/signals.dart';
 
 class MapScreen extends StatefulWidget {
@@ -26,6 +27,7 @@ class _MapScreenState extends State<MapScreen> {
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();
+  final _dangerZones = DangerZoneService();
   final _searchCtrl = TextEditingController();
 
   MapLibreMapController? _map;
@@ -68,6 +70,9 @@ class _MapScreenState extends State<MapScreen> {
   int _offRouteCount = 0;
   bool _rerouting = false;
   final Set<int> _alerted = {};
+  List<DangerZone> _zones = const [];
+  final Set<int> _zoneAlerted = {};
+  bool _inZone = false;
   String? _alertText;
 
   @override
@@ -235,6 +240,12 @@ class _MapScreenState extends State<MapScreen> {
       setState(() {
         _plan = plan;
         _alerted.clear();
+        _zoneAlerted.clear();
+        _zones = const [];
+      });
+      // Danger zones are computed in the background (camera list may download once).
+      _dangerZones.zonesFor(plan.chosen).then((z) {
+        if (mounted && identical(_plan, plan)) setState(() => _zones = z);
       });
       await _drawRoute();
       if (fit) await _fitRoute(plan.chosen);
@@ -277,6 +288,7 @@ class _MapScreenState extends State<MapScreen> {
       _navigating = false;
       _guidance = null;
       _alertText = null;
+      _inZone = false;
     });
     _drawRoute();
   }
@@ -311,6 +323,7 @@ class _MapScreenState extends State<MapScreen> {
       _offRouteCount = 0;
     }
     _checkAlerts(g, route);
+    _checkDangerZones(g);
   }
 
   /// Sound alert when approaching a reported slowdown on the route.
@@ -328,6 +341,20 @@ class _MapScreenState extends State<MapScreen> {
         });
       }
     }
+  }
+
+  /// Legal danger-zone alert: one beep when entering a zone, plus a banner
+  /// while inside it. The camera position is never given.
+  void _checkDangerZones(GuidanceState g) {
+    var inside = false;
+    for (var i = 0; i < _zones.length; i++) {
+      final z = _zones[i];
+      if (g.alongMeters >= z.startMeters - 100 && g.alongMeters <= z.endMeters) {
+        inside = true;
+        if (_zoneAlerted.add(i)) _beep();
+      }
+    }
+    if (inside != _inZone) setState(() => _inZone = inside);
   }
 
   void _beep() {
@@ -529,6 +556,24 @@ class _MapScreenState extends State<MapScreen> {
           ),
           SafeArea(child: _navigating ? _buildNavigationTop() : _buildSearchTop()),
           if (_alertText != null) _buildAlert(),
+          if (_navigating && _inZone && _alertText == null)
+            Positioned(
+              top: MediaQuery.of(context).padding.top + 130,
+              left: 24,
+              right: 24,
+              child: Material(
+                color: const Color(0xFFFF9100),
+                borderRadius: BorderRadius.circular(12),
+                child: const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Row(children: [
+                    Icon(Icons.warning_amber_rounded, color: Colors.black),
+                    SizedBox(width: 8),
+                    Expanded(child: Text('Zone de danger', style: TextStyle(color: Colors.black, fontSize: 16, fontWeight: FontWeight.w600))),
+                  ]),
+                ),
+              ),
+            ),
           if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
           if (_offlineStatus != null)
             Positioned(

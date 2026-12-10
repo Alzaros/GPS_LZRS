@@ -43,6 +43,9 @@ class RouteResult {
   final List<TrafficSection> traffic;
   final List<SpeedLimitSection> speedLimits;
 
+  /// Motorway stretches as [start, end] meters from the route start.
+  final List<(double, double)> motorwayRanges;
+
   /// Traffic lights / stop signs on the route (Rapide mode only, if known).
   ControlCount? controls;
 
@@ -57,9 +60,13 @@ class RouteResult {
     required this.maneuvers,
     required this.traffic,
     this.speedLimits = const [],
+    this.motorwayRanges = const [],
   }) : cumulated = cumulativeDistances(points);
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
+
+  bool isMotorwayAt(double alongMeters) =>
+      motorwayRanges.any((r) => alongMeters >= r.$1 && alongMeters <= r.$2);
 
   /// Legal speed limit (km/h) at [alongMeters] from the start, if known.
   int? speedLimitAt(double alongMeters) {
@@ -255,6 +262,7 @@ class RoutingService {
     var hasToll = false;
     final traffic = <TrafficSection>[];
     final speedLimits = <SpeedLimitSection>[];
+    final motorwayRanges = <(double, double)>[];
     for (final s in (route['sections'] as List? ?? const [])) {
       final m = s as Map<String, dynamic>;
       final type = (m['sectionType'] as String? ?? '').toUpperCase();
@@ -263,6 +271,7 @@ class RoutingService {
       switch (type) {
         case 'MOTORWAY':
           motorway += at(end) - at(start);
+          motorwayRanges.add((at(start), at(end)));
         case 'TOLL_ROAD':
         case 'TOLL':
           hasToll = true;
@@ -301,6 +310,7 @@ class RoutingService {
       maneuvers: maneuvers,
       traffic: traffic,
       speedLimits: speedLimits,
+      motorwayRanges: motorwayRanges,
     );
   }
 }
