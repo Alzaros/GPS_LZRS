@@ -1,0 +1,38 @@
+name: Preview map data (data only, no app build)
+
+# Downloads the Bordeaux streets for the web preview's map
+# (web/preview/roads.json) and commits the file to the branch. Runs when the
+# script changes on a preview branch, or manually. It never builds the app.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/preview-*']
+    paths: ['tool/preview/osm_roads.py']
+
+permissions:
+  contents: write
+
+jobs:
+  roads:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # SHA-256 repository: clone the branch directly (actions/checkout cannot).
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Download OpenStreetMap streets
+        run: mkdir -p web/preview && python3 tool/preview/osm_roads.py
+
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add web/preview/roads.json
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
+          git commit -m "Update the preview's Bordeaux street map"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
