@@ -6,6 +6,11 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 - **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark between sunset and sunrise at the current position, computed on the phone), Light or Dark.
 - **Live traffic**: TomTom traffic flow overlay, toggle in settings.
+- **Own routing engine (Nouvelle-Aquitaine)**: [Valhalla](https://github.com/valhalla/valhalla) runs on the iPhone on an OpenStreetMap road graph bundled in the app, so the road choice follows our own preferences and works without a connection. When online, TomTom adds live traffic (travel time, jams, speed limits, guidance) along exactly those roads (route reconstruction). Outside the region, or if the engine fails, TomTom routing is used as before. The route card shows "moteur LZRS" when our engine chose the roads.
+  - Rapide: our fastest route, plus a variant that leaves out the streets TomTom reports as jammed or closed on it (TomTom Traffic Incidents, used per request and never stored), compete with TomTom's live-traffic alternatives; live travel time decides, then the traffic-light tie-break. This finds the empty side streets around a jam.
+  - Normal: Valhalla's balanced costing.
+  - In every mode, minutes stuck in traffic count double when comparing routes (better to drive 10 more minutes than wait 10 in a jam), and when the chosen route is jammed, a variant avoiding the jammed streets is tried.
+  - Chill: three variants from "no motorway or trunk road at all" to "a few", always without unpaved roads; the calmest one within the detour slider wins.
 - **Route modes**, picked on the route card before each trip (last choice remembered):
   - **Rapide**: minimal travel time with live traffic, any road; TomTom alternatives compared, rerouting every minute.
   - **Normal**: balanced TomTom route (`routeType=eco`) with live traffic.
@@ -27,16 +32,20 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Report a problem**: an orange button while driving logs, in one tap, the position, time, speed, route mode, destination, next instruction and the current route (simplified). Settings > Reports lists them (tap to see the spot on the map, add a note, delete) and exports them as a GeoJSON file through the iOS share sheet (opens in geojson.io, uMap, QGIS).
 - **Languages**: French and English. Follows the phone language (French phones get French, any other language English) or a manual choice in settings. Strings are written inline as `tr('français', 'English')` (`lib/i18n.dart`); TomTom instructions and Photon results follow the same language.
 
+- **Web preview** (`tool/build_web_preview.sh`): the same interface in a browser in demo mode (`--dart-define=DEMO=true`): simulated position in Bordeaux, sample search results, three simulated routes and a car that drives along the route. No network calls and no TomTom key, so the map has no streets. Used to check the interface before each iPhone build.
+
 ## Planned
 
-- Self-hosted routing (GraphHopper or Valhalla) with a custom profile.
+- Own routing engine for the rest of France (one Geofabrik extract per region in the tiles workflow).
+- Feed live TomTom jams into the engine's costs (today they only rank its routes).
 - CarPlay (requires a paid Apple developer account and an Apple entitlement).
 
 ## Setup
 
 1. Create a free TomTom key at developer.tomtom.com.
 2. Add it as the `TOMTOMSECRET` repository secret (Settings > Secrets and variables > Actions).
-3. Builds are manual: Actions > "iOS build" > Run workflow. It builds an unsigned `GPS_LZRS.ipa` on a macOS runner and publishes it in **Releases**.
+3. Routing graph (once, then to refresh the road data): Actions > "Routing tiles (Nouvelle-Aquitaine)" > Run workflow. It builds the Valhalla graph on a Linux runner (about 30 to 60 minutes) and publishes `valhalla_tiles.tar.gz` on the `routing-tiles` release. See `tool/build_routing_tiles.sh`.
+4. Builds are manual: Actions > "iOS build" > Run workflow. It builds an unsigned `GPS_LZRS.ipa` on a macOS runner, adds the routing graph from the `routing-tiles` release (if any) to the app, and publishes it in **Releases**. Requires iOS 16.4 or later.
 
 ## Install on iPhone (AltStore)
 

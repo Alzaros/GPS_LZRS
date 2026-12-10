@@ -818,6 +818,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "4.7.0"
+  valhalla_router:
+    dependency: "direct main"
+    description:
+      path: "packages/valhalla_router"
+      relative: true
+    source: path
+    version: "0.1.0"
   vector_math:
     dependency: transitive
     description:

@@ -1,0 +1,87 @@
+name: Routing tiles (Nouvelle-Aquitaine)
+
+# Builds the Valhalla routing graph bundled in the app, from the latest
+# OpenStreetMap extracts (Geofabrik), and publishes it on the fixed
+# "routing-tiles" release. The iOS build workflow picks it up from there.
+# Manual only: run it when the road data should be refreshed (monthly is plenty).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: routing-tiles
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # Must match the Valhalla version inside valhalla-mobile
+  # (packages/valhalla_router/ios/valhalla_router/Package.swift).
+  PYVALHALLA_VERSION: "3.6.3"
+  # Nouvelle-Aquitaine = the former Aquitaine, Limousin and Poitou-Charentes regions.
+  REGIONS: "aquitaine limousin poitou-charentes"
+
+jobs:
+  tiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      # SHA-256 repository: actions/checkout cannot fetch it, clone with git.
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git log -1 --format='%H %s'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Valhalla and osmium
+        run: |
+          pip install "pyvalhalla==${PYVALHALLA_VERSION}" osmium
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+
+      - name: Download OpenStreetMap extracts
+        run: |
+          mkdir -p osm
+          for r in $REGIONS; do
+            curl -sSfL --retry 3 -o "osm/$r.osm.pbf" \
+              "https://download.geofabrik.de/europe/france/$r-latest.osm.pbf"
+          done
+          ls -lh osm
+
+      - name: Build tiles
+        run: tool/build_routing_tiles.sh out osm/*.osm.pbf
+
+      - name: Smoke test (Bordeaux -> Niort)
+        run: |
+          python -I - <<'PY'
+          import json
+          from valhalla import Actor, get_config
+          actor = Actor(get_config(tile_extract="out/valhalla_tiles.tar", tile_dir=""))
+          req = {"locations": [{"lat": 44.8378, "lon": -0.5792}, {"lat": 46.3237, "lon": -0.4588}],
+                 "costing": "auto", "units": "kilometers"}
+          s = json.loads(actor.route(json.dumps(req)))["trip"]["summary"]
+          print(f"{s['length']:.0f} km, {s['time'] / 60:.0f} min")
+          assert 150 < s["length"] < 250, s
+          PY
+
+      - name: Compress
+        run: |
+          gzip -6 -c out/valhalla_tiles.tar > valhalla_tiles.tar.gz
+          ls -lh out/valhalla_tiles.tar valhalla_tiles.tar.gz
+
+      - name: Publish on the routing-tiles release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Valhalla ${PYVALHALLA_VERSION} routing tiles for Nouvelle-Aquitaine (${REGIONS}), built $(date -u +%F) from Geofabrik extracts. Data © OpenStreetMap contributors, ODbL."
+          if ! gh release view routing-tiles >/dev/null 2>&1; then
+            gh release create routing-tiles --title "Routing tiles" --notes "$notes" --latest=false
+          else
+            gh release edit routing-tiles --notes "$notes"
+          fi
+          gh release upload routing-tiles valhalla_tiles.tar.gz --clobber

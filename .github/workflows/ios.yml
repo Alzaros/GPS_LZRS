@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel  # arm64 macOS runners are often capacity-limited
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout cannot
       # fetch by SHA, so clone the pushed branch directly.
@@ -25,6 +25,14 @@ jobs:
           git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
             "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git log -1 --format='%H %s'
+
+      # Plugins such as connectivity_plus use iOS 26 SDK APIs: use the newest
+      # Xcode installed on the image, not the image default.
+      - name: Select newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          xcodebuild -version
 
       - uses: subosito/flutter-action@v2
         with:
@@ -49,10 +57,41 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch Valhalla engine
+        run: tool/fetch_valhalla_engine.sh
+
+      # Xcode hangs downloading MapLibre's binary package on this runner.
+      - name: Vendor MapLibre binary
+        run: tool/vendor_maplibre_ios.sh
+
+      # Resolve Swift packages on their own step with a time limit, so a hang
+      # shows up quickly with the downloaded state listed.
+      - name: Resolve Swift packages
+        timeout-minutes: 25
+        run: |
+          if ! perl -e 'alarm shift; exec @ARGV' 900 flutter build ios --config-only --release --no-codesign; then
+            echo "::error::Swift package resolution did not finish in 15 min"
+            find ~/Library/Developer/Xcode/DerivedData -maxdepth 4 -path '*SourcePackages*' 2>/dev/null | head -50
+            exit 1
+          fi
+
       - name: Build iOS (no codesign)
         env:
           TOMTOM_KEY: ${{ secrets.TOMTOMSECRET || secrets.TOMTOM_KEY }}
         run: flutter build ios --release --no-codesign --dart-define=TOMTOM_KEY="$TOMTOM_KEY"
+
+      # On-device routing engine: graph published by the "Routing tiles"
+      # workflow. Without it the app simply routes with TomTom.
+      - name: Add routing tiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download routing-tiles -R "$GITHUB_REPOSITORY" -p valhalla_tiles.tar.gz -O tiles.tar.gz; then
+            gunzip -c tiles.tar.gz > build/ios/iphoneos/Runner.app/valhalla_tiles.tar
+            ls -lh build/ios/iphoneos/Runner.app/valhalla_tiles.tar
+          else
+            echo "::warning::No routing-tiles release yet: this build routes with TomTom only"
+          fi
 
       - name: Package .ipa
         run: |

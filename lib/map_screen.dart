@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' show Point;
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -8,18 +10,21 @@ import 'package:material_ui/material_ui.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'config.dart';
+import 'demo.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'navigation.dart';
 import 'reports_screen.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
+import 'services/offline_routing.dart';
 import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
 import 'services/reports.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
+import 'services/traffic_jams.dart';
 
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
@@ -29,7 +34,10 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  final _routing = RoutingService(null, SignalsService());
+  final _routing = RoutingService(
+      null, SignalsService(), Demo.enabled ? null : OfflineRouter(), TrafficJamsService());
+  DemoDriver? _demoDriver;
+  Timer? _demoTimer;
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();
@@ -83,6 +91,12 @@ class _MapScreenState extends State<MapScreen> {
   // Route
   Place? _destination;
   RoutePlan? _plan;
+  int _routeRequest = 0;
+
+  /// Per-trip options (unticked for each new destination).
+  RouteAvoid _avoid = const RouteAvoid();
+  bool _searching = false;
+  String? _searchMessage;
   bool _loading = false;
   String? _error;
 
@@ -135,6 +149,7 @@ class _MapScreenState extends State<MapScreen> {
     _positionSub?.cancel();
     _rerouteTimer?.cancel();
     _nightTimer?.cancel();
+    _demoTimer?.cancel();
     _debounce?.cancel();
     _wifiSub?.cancel();
     _beepPlayer.dispose();
@@ -166,6 +181,7 @@ class _MapScreenState extends State<MapScreen> {
     _searchFocus.addListener(() {
       if (mounted) setState(() {});
     });
+    if (Demo.enabled) return; // no downloads in the web preview
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
       if (wifi) _runOfflineAuto();
@@ -175,6 +191,10 @@ class _MapScreenState extends State<MapScreen> {
   // ---------------------------------------------------------------- Position
 
   Future<void> _startLocation() async {
+    if (Demo.enabled) {
+      _startDemoLocation();
+      return;
+    }
     var perm = await Geolocator.checkPermission();
     if (perm == LocationPermission.denied) {
       perm = await Geolocator.requestPermission();
@@ -202,6 +222,56 @@ class _MapScreenState extends State<MapScreen> {
     ).listen(_onPosition);
   }
 
+  /// Web preview: the car starts in Bordeaux and drives along the route.
+  void _startDemoLocation() {
+    var pos = Demo.start;
+    var heading = 0.0;
+    void emit(double speedMs) => _onPosition(Position(
+          latitude: pos.lat,
+          longitude: pos.lon,
+          timestamp: DateTime.now(),
+          accuracy: 5,
+          altitude: 0,
+          altitudeAccuracy: 0,
+          heading: heading,
+          headingAccuracy: 0,
+          speed: speedMs,
+          speedAccuracy: 0,
+        ));
+    WidgetsBinding.instance.addPostFrameCallback((_) => emit(0));
+    _demoTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final d = _demoDriver;
+      if (!_navigating || d == null) return;
+      (pos, heading) = d.step(1);
+      emit(Demo.speedMs);
+      _drawDemoCar();
+      if (_following) {
+        _map?.animateCamera(
+          CameraUpdate.newCameraPosition(
+            CameraPosition(target: LatLng(pos.lat, pos.lon), zoom: _autoZoom ?? 16, bearing: heading),
+          ),
+          duration: const Duration(milliseconds: 900),
+        );
+      }
+    });
+  }
+
+  /// The blue dot, drawn by hand in the preview (no GPS puck on the web).
+  Future<void> _drawDemoCar() async {
+    final p = _position;
+    if (!Demo.enabled || p == null || !_styleReady) return;
+    await _map?.setGeoJsonSource('demo-car', {
+      'type': 'FeatureCollection',
+      'features': [
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {'type': 'Point', 'coordinates': [p.lon, p.lat]},
+        },
+      ],
+    });
+  }
+
   void _onPosition(Position p) {
     final first = _position == null;
     _position = LatLon(p.latitude, p.longitude);
@@ -224,6 +294,11 @@ class _MapScreenState extends State<MapScreen> {
     final map = _map;
     if (map == null) return;
     _styleReady = true;
+    if (Demo.enabled) {
+      // No traffic tiles in the preview (no key, no network).
+      await _addRouteLayers(map);
+      return;
+    }
     await map.addSource(
       'traffic',
       RasterSourceProperties(
@@ -239,6 +314,10 @@ class _MapScreenState extends State<MapScreen> {
     );
     await map.setLayerVisibility('traffic-layer', _trafficLayer);
 
+    await _addRouteLayers(map);
+  }
+
+  Future<void> _addRouteLayers(MapLibreMapController map) async {
     await map.addGeoJsonSource('route-alt', _lineGeoJson(null));
     await map.addLineLayer(
       'route-alt',
@@ -272,8 +351,74 @@ class _MapScreenState extends State<MapScreen> {
         lineJoin: 'round',
       ),
     );
+    // Slowed-down stretches of the route, drawn over it in red.
+    await map.addGeoJsonSource('route-traffic', _linesOf(const []));
+    await map.addLineLayer(
+      'route-traffic',
+      'route-traffic-layer',
+      const LineLayerProperties(
+        lineColor: '#E53935',
+        lineWidth: 6,
+        lineCap: 'round',
+        lineJoin: 'round',
+      ),
+    );
+    if (Demo.enabled) {
+      await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
+      await map.addCircleLayer(
+        'demo-car',
+        'demo-car-layer',
+        const CircleLayerProperties(
+          circleRadius: 9,
+          circleColor: '#1A73E8',
+          circleStrokeColor: '#FFFFFF',
+          circleStrokeWidth: 3,
+        ),
+      );
+      await _drawDemoCar();
+    }
     await _drawRoute();
   }
+
+  /// The jammed parts of [r] (TomTom traffic sections with a delay).
+  static List<List<LatLon>> _jamStretches(RouteResult? r) {
+    if (r == null) return const [];
+    final out = <List<LatLon>>[];
+    for (final t in r.traffic) {
+      final end = t.endMeters;
+      if (end == null || end <= t.startMeters || t.delaySeconds < 30) continue;
+      final part = <LatLon>[];
+      for (var i = 0; i < r.points.length; i++) {
+        if (r.cumulated[i] >= t.startMeters && r.cumulated[i] <= end) part.add(r.points[i]);
+      }
+      if (part.length >= 2) out.add(part);
+    }
+    return out;
+  }
+
+  Map<String, dynamic> _linesOf(List<List<LatLon>> lines) => {
+    'type': 'FeatureCollection',
+    'features': [
+      for (final l in lines)
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {
+            'type': 'LineString',
+            'coordinates': [
+              for (final p in l) [p.lon, p.lat],
+            ],
+          },
+        },
+    ],
+  };
+
+  Map<String, dynamic> _linesGeoJson(List<RouteResult> routes) => {
+    'type': 'FeatureCollection',
+    'features': [
+      for (final r in routes) ...(_lineGeoJson(r)['features'] as List),
+    ],
+  };
 
   Map<String, dynamic> _lineGeoJson(RouteResult? r) => {
     'type': 'FeatureCollection',
@@ -296,13 +441,13 @@ class _MapScreenState extends State<MapScreen> {
     final map = _map;
     if (map == null || !_styleReady) return;
     final plan = _plan;
-    final showAlt =
-        plan != null && !_navigating && !identical(plan.chosen, plan.fastest);
-    await map.setGeoJsonSource(
-      'route-alt',
-      _lineGeoJson(showAlt ? plan.fastest : null),
-    );
+    // Before departure, the other choices are drawn in grey under the route.
+    final others = plan == null || _navigating
+        ? const <RouteResult>[]
+        : plan.options.where((r) => !identical(r, plan.chosen)).toList();
+    await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
+    await map.setGeoJsonSource('route-traffic', _linesOf(_jamStretches(plan?.chosen)));
   }
 
   Future<void> _fitRoute(RouteResult r) async {
@@ -331,14 +476,45 @@ class _MapScreenState extends State<MapScreen> {
 
   void _onSearchChanged(String q) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 350), () async {
-      try {
-        final res = await _geocoding.search(q, near: _position);
-        if (mounted && _searchCtrl.text == q) setState(() => _results = res);
-      } catch (_) {
-        // offline or Photon down: keep the previous results
+    if (q.trim().length < 3) {
+      setState(() {
+        _results = [];
+        _searchMessage = null;
+      });
+      return;
+    }
+    _debounce = Timer(const Duration(milliseconds: 450), () => _runSearch(q));
+  }
+
+  /// "Rechercher" on the keyboard: search now, without waiting.
+  void _onSearchSubmitted(String q) {
+    _debounce?.cancel();
+    if (q.trim().length < 3) {
+      setState(() => _searchMessage = tr('Tape au moins 3 lettres.', 'Type at least 3 letters.'));
+      return;
+    }
+    _runSearch(q);
+  }
+
+  Future<void> _runSearch(String q) async {
+    setState(() => _searching = true);
+    try {
+      final res = await _geocoding.search(q, near: _position);
+      if (!mounted || _searchCtrl.text != q) return;
+      setState(() {
+        _results = res;
+        _searchMessage = res.isEmpty ? tr('Aucun résultat pour « $q ».', 'No results for "$q".') : null;
+      });
+    } catch (_) {
+      if (mounted && _searchCtrl.text == q) {
+        setState(() => _searchMessage = tr(
+              'Recherche impossible (pas de connexion ?).',
+              'Search failed (no connection?).',
+            ));
       }
-    });
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
   }
 
   Future<void> _selectDestination(Place place) async {
@@ -349,6 +525,7 @@ class _MapScreenState extends State<MapScreen> {
       _tollPlan = null;
       _tollAlerted.clear();
       _destination = place;
+      _avoid = const RouteAvoid();
       _results = [];
       _searchCtrl.text = place.name;
     });
@@ -367,19 +544,23 @@ class _MapScreenState extends State<MapScreen> {
       _loading = true;
       _error = null;
     });
+    final request = ++_routeRequest;
     try {
       final plan = await _routing.plan(
         from,
         to.position,
         mode: _mode,
         maxDetourMinutes: _detourMinutes,
+        alternatives: !_navigating,
+        avoid: _avoid,
       );
-      if (!mounted) return;
+      // Destination cleared or changed meanwhile: drop this result.
+      if (!mounted || request != _routeRequest || _destination != to) return;
       await _applyPlan(plan, fit: fit);
     } catch (e) {
-      if (mounted) setState(() => _error = e.toString());
+      if (mounted && request == _routeRequest) setState(() => _error = e.toString());
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && request == _routeRequest) setState(() => _loading = false);
     }
   }
 
@@ -398,7 +579,8 @@ class _MapScreenState extends State<MapScreen> {
     // driving, keep the original suggestion (exiting makes the app reroute).
     if (!_navigating) _computeTollPlan();
     // Danger zones are computed in the background (camera list may download once).
-    _dangerZones.zonesFor(plan.chosen).then((z) {
+    (Demo.enabled ? Future.value(Demo.zones(plan.chosen)) : _dangerZones.zonesFor(plan.chosen))
+        .then((z) {
       if (mounted && identical(_plan, plan)) setState(() => _zones = z);
     });
     await _drawRoute();
@@ -406,12 +588,29 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _clearRoute() {
+    _routeRequest++; // a calculation still running is ignored
+    FocusScope.of(context).unfocus();
     setState(() {
       _destination = null;
       _plan = null;
+      _loading = false;
+      _error = null;
+      _results = [];
+      _searchMessage = null;
+      _tollPlan = null;
+      _tollSaverOn = false;
+      _tollDismissed = false;
+      _avoid = const RouteAvoid();
       _searchCtrl.clear();
     });
     _drawRoute();
+  }
+
+  /// Picks another of the proposed routes (before departure).
+  void _chooseRoute(RouteResult r) {
+    final plan = _plan;
+    if (plan == null || identical(plan.chosen, r)) return;
+    _applyPlan(plan.choose(r));
   }
 
   // ---------------------------------------------------------------- Navigation
@@ -429,6 +628,7 @@ class _MapScreenState extends State<MapScreen> {
     // Map turns with the direction of travel (course from GPS), heading-up.
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
     _autoZoom = null;
+    if (Demo.enabled && _plan != null) _demoDriver = DemoDriver(_plan!.chosen);
     final every = _mode == RouteMode.fast
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
@@ -513,6 +713,8 @@ class _MapScreenState extends State<MapScreen> {
   /// refreshed silently with the latest traffic.
   Future<void> _reroute({bool force = false}) async {
     if (_rerouting || !_navigating) return;
+    // Preview: the simulated car follows its route; only a mode change reroutes.
+    if (Demo.enabled && !force) return;
     final from = _position, to = _destination;
     if (from == null || to == null) return;
     _rerouting = true;
@@ -522,6 +724,7 @@ class _MapScreenState extends State<MapScreen> {
         to.position,
         mode: _mode,
         maxDetourMinutes: _detourMinutes,
+        avoid: _avoid,
       );
       if (!mounted || !_navigating) return;
       final current = _plan?.chosen;
@@ -993,7 +1196,10 @@ class _MapScreenState extends State<MapScreen> {
       final styles = [Config.styleDay, Config.styleNight];
       for (var i = 0; i < styles.length; i++) {
         final step = i == 0 ? tr('jour', 'day') : tr('nuit', 'night');
-        await downloadOfflineRegion(
+        // On iOS the download future may never complete after 100 %, so the
+        // step also ends on the Success event or when progress reaches 100.
+        final done = Completer<void>();
+        unawaited(downloadOfflineRegion(
           OfflineRegionDefinition(
             bounds: bounds,
             mapStyleUrl: styles[i],
@@ -1002,30 +1208,39 @@ class _MapScreenState extends State<MapScreen> {
           ),
           metadata: {'name': '${_destination?.name ?? tr('Trajet', 'Trip')} ($step)'},
           onEvent: (e) {
-            if (!mounted) return;
-            if (e is InProgress) {
-              setState(
-                () => _offlineStatus =
-                    '${tr('Carte hors ligne', 'Offline map')} ($step) : ${e.progress.round()} %',
-              );
+            if (e is Success) {
+              if (!done.isCompleted) done.complete();
+            } else if (e is Error) {
+              if (!done.isCompleted) done.completeError(e.cause);
+            } else if (e is InProgress) {
+              if (mounted) {
+                _showOfflineStatus('${tr('Carte hors ligne', 'Offline map')} ($step) : ${e.progress.round()} %');
+              }
+              if (e.progress >= 100 && !done.isCompleted) done.complete();
             }
           },
-        );
+        ).then((_) {
+          if (!done.isCompleted) done.complete();
+        }, onError: (Object e) {
+          if (!done.isCompleted) done.completeError(e);
+        }));
+        await done.future.timeout(const Duration(minutes: 10));
       }
-      if (mounted) {
-        setState(
-          () => _offlineStatus = _offlineDone,
-        );
-      }
+      if (mounted) _showOfflineStatus(_offlineDone);
     } catch (e) {
-      if (mounted) {
-        setState(() => _offlineStatus = '${tr('Téléchargement impossible', 'Download failed')} : $e');
-      }
+      if (mounted) _showOfflineStatus('${tr('Téléchargement impossible', 'Download failed')} : $e');
     }
-    Timer(const Duration(seconds: 5), () {
-      if (mounted && _offlineStatus == _offlineDone) {
-        setState(() => _offlineStatus = null);
-      }
+  }
+
+  Timer? _offlineTimer;
+
+  /// Shows a download status line that hides itself after a few seconds
+  /// without news (a stuck "100 %" never stays on screen).
+  void _showOfflineStatus(String text) {
+    setState(() => _offlineStatus = text);
+    _offlineTimer?.cancel();
+    _offlineTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _offlineStatus = null);
     });
   }
 
@@ -1160,7 +1375,9 @@ class _MapScreenState extends State<MapScreen> {
               key: ValueKey(
                 _night,
               ), // reload the style when switching day/night
-              styleString: _night ? Config.styleNight : Config.styleDay,
+              styleString: Demo.enabled
+                  ? Demo.style(_night)
+                  : (_night ? Config.styleNight : Config.styleDay),
               // The map is rebuilt on every day/night switch (possibly while
               // driving), so start from the current position, not a fixed
               // point, and keep following the car when navigating.
@@ -1170,7 +1387,11 @@ class _MapScreenState extends State<MapScreen> {
                     : LatLng(_position!.lat, _position!.lon),
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
-              myLocationEnabled: true,
+              // Compass below the search bar / guidance banner, not under it.
+              compassEnabled: !kIsWeb, // web cannot move it from under the search bar
+              compassViewPosition: CompassViewPosition.topRight,
+              compassViewMargins: const Point(16, 150),
+              myLocationEnabled: !Demo.enabled,
               myLocationRenderMode: MyLocationRenderMode.gps,
               myLocationTrackingMode: _navigating && _following
                   ? MyLocationTrackingMode.trackingGps
@@ -1267,6 +1488,7 @@ class _MapScreenState extends State<MapScreen> {
     return Padding(
       padding: const EdgeInsets.all(12),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Material(
@@ -1281,6 +1503,8 @@ class _MapScreenState extends State<MapScreen> {
                     controller: _searchCtrl,
                     focusNode: _searchFocus,
                     onChanged: _onSearchChanged,
+                    onSubmitted: _onSearchSubmitted,
+                    textInputAction: TextInputAction.search,
                     decoration: InputDecoration(
                       hintText: tr('Où va-t-on ?', 'Where to?'),
                       border: InputBorder.none,
@@ -1291,7 +1515,16 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                   ),
                 ),
-                if (_destination != null)
+                if (_searching)
+                  const Padding(
+                    padding: EdgeInsets.all(8),
+                    child: SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+                if (_destination != null || _searchCtrl.text.isNotEmpty)
                   IconButton(
                     icon: const Icon(Icons.close),
                     onPressed: _clearRoute,
@@ -1303,10 +1536,22 @@ class _MapScreenState extends State<MapScreen> {
               ],
             ),
           ),
-          if (_results.isNotEmpty)
+          if (_searchMessage != null && _results.isEmpty)
             Card(
               margin: const EdgeInsets.only(top: 8),
-              child: Column(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text(_searchMessage!),
+              ),
+            )
+          else if (_results.isNotEmpty)
+            Card(
+              margin: const EdgeInsets.only(top: 8),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.5),
+                child: ListView(
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
                 children: [
                   for (final r in _results)
                     ListTile(
@@ -1319,6 +1564,7 @@ class _MapScreenState extends State<MapScreen> {
                       },
                     ),
                 ],
+              ),
               ),
             )
           else if (_destination == null &&
@@ -1413,24 +1659,28 @@ class _MapScreenState extends State<MapScreen> {
 
   Widget _buildNavigationTop() {
     final g = _guidance;
-    return Padding(
+    // Compact banner at the top, like Waze: it must never grow with the screen.
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Padding(
       padding: const EdgeInsets.all(12),
       child: Material(
         color: const Color(0xFF1E88E5),
         borderRadius: BorderRadius.circular(16),
         elevation: 6,
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Row(
             children: [
               Icon(
                 maneuverIcon(g?.next?.maneuver),
                 color: Colors.white,
-                size: 56,
+                size: 44,
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
@@ -1443,7 +1693,7 @@ class _MapScreenState extends State<MapScreen> {
                             ),
                       style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 30,
+                        fontSize: 26,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
@@ -1454,7 +1704,7 @@ class _MapScreenState extends State<MapScreen> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 16,
+                          fontSize: 15,
                         ),
                       ),
                   ],
@@ -1463,6 +1713,7 @@ class _MapScreenState extends State<MapScreen> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -1536,9 +1787,10 @@ class _MapScreenState extends State<MapScreen> {
           Material(
             shape: const CircleBorder(),
             elevation: 6,
+            // Explicit colours: this context is above the map's day/night theme.
             color: over
                 ? const Color(0xFFE53935)
-                : Theme.of(context).colorScheme.surface,
+                : (_night ? const Color(0xFF263238) : Colors.white),
             child: SizedBox(
               width: 68,
               height: 68,
@@ -1550,14 +1802,14 @@ class _MapScreenState extends State<MapScreen> {
                     style: TextStyle(
                       fontSize: 24,
                       fontWeight: FontWeight.bold,
-                      color: over ? Colors.white : null,
+                      color: over || _night ? Colors.white : Colors.black,
                     ),
                   ),
                   Text(
                     'km/h',
                     style: TextStyle(
                       fontSize: 11,
-                      color: over ? Colors.white : null,
+                      color: over || _night ? Colors.white70 : Colors.black54,
                     ),
                   ),
                 ],
@@ -1728,14 +1980,21 @@ class _MapScreenState extends State<MapScreen> {
                 tooltip: tr('Garder la carte hors ligne', 'Keep map offline'),
                 onPressed: () => _downloadOffline(r),
               ),
+              IconButton(
+                icon: const Icon(Icons.close),
+                tooltip: tr('Annuler le trajet', 'Cancel trip'),
+                onPressed: _clearRoute,
+              ),
             ],
           ),
           const SizedBox(height: 4),
-          Text(
-            '${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
-            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
+          if (plan.options.length > 1)
+            _buildRouteChoices(plan)
+          else
+            Text(
+              '${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
+              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+            ),
           const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,
@@ -1769,6 +2028,8 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
           const SizedBox(height: 8),
+          _buildAvoidOptions(),
+          const SizedBox(height: 4),
           Wrap(
             spacing: 8,
             runSpacing: 4,
@@ -1782,6 +2043,7 @@ class _MapScreenState extends State<MapScreen> {
                   ),
                   visualDensity: VisualDensity.compact,
                 ),
+              if ((r.motorwayShare * 100).round() >= 5)
               Chip(
                 label: Text('${(r.motorwayShare * 100).round()} % ${tr('autoroute', 'motorway')}'),
                 visualDensity: VisualDensity.compact,
@@ -1791,6 +2053,12 @@ class _MapScreenState extends State<MapScreen> {
                   label: Text(
                     '${tr('trafic', 'traffic')} +${formatDuration(r.trafficDelaySeconds)}',
                   ),
+                  visualDensity: VisualDensity.compact,
+                ),
+              if (r.ownEngine)
+                const Chip(
+                  avatar: Icon(Icons.alt_route, size: 16),
+                  label: Text('moteur LZRS'),
                   visualDensity: VisualDensity.compact,
                 ),
               if (r.hasToll)
@@ -1820,6 +2088,92 @@ class _MapScreenState extends State<MapScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  /// Per-trip ticks: no tolls, no motorways, no ferries (e.g. the Royan bac).
+  Widget _buildAvoidOptions() {
+    Widget chip(String label, bool on, RouteAvoid Function(bool) next) => FilterChip(
+          label: Text(label),
+          selected: on,
+          visualDensity: VisualDensity.compact,
+          onSelected: _loading
+              ? null
+              : (v) {
+                  setState(() => _avoid = next(v));
+                  _computeRoute();
+                },
+        );
+    return Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      children: [
+        chip(tr('Sans péage', 'No tolls'), _avoid.tolls, (v) => _avoid.copyWith(tolls: v)),
+        chip(tr('Sans autoroute', 'No motorways'), _avoid.motorways, (v) => _avoid.copyWith(motorways: v)),
+        chip(tr('Sans ferry', 'No ferries'), _avoid.ferries, (v) => _avoid.copyWith(ferries: v)),
+      ],
+    );
+  }
+
+  /// Up to 3 routes side by side (Waze-style): tap one to take it.
+  Widget _buildRouteChoices(RoutePlan plan) {
+    final options = plan.options;
+    final best = options
+        .map((o) => o.travelTimeSeconds)
+        .reduce((a, b) => a < b ? a : b);
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        for (var i = 0; i < options.length; i++) ...[
+          if (i > 0) const SizedBox(width: 8),
+          Expanded(
+            child: Builder(builder: (_) {
+              final o = options[i];
+              final selected = identical(o, plan.chosen);
+              final extra = o.travelTimeSeconds - best;
+              final motorway = (o.motorwayShare * 100).round();
+              return InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => _chooseRoute(o),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    color: selected ? const Color(0xFF33CCFF).withValues(alpha: 0.18) : null,
+                    border: Border.all(
+                      color: selected ? const Color(0xFF33CCFF) : scheme.outlineVariant,
+                      width: selected ? 2 : 1,
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        formatDuration(o.travelTimeSeconds),
+                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                      ),
+                      Text(formatDistance(o.lengthMeters), style: const TextStyle(fontSize: 13)),
+                      Text(
+                        extra < 60
+                            ? tr('le + rapide', 'fastest')
+                            : '+${formatDuration(extra)}',
+                        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                      ),
+                      if (motorway >= 5)
+                        Text(
+                          '$motorway % ${tr('autoroute', 'motorway')}',
+                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+          ),
+        ],
+      ],
     );
   }
 

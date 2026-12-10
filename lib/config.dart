@@ -10,12 +10,17 @@ class Config {
 
   /// OpenFreeMap base styles (OpenStreetMap data, free, no key).
   static const styleDay = 'https://tiles.openfreemap.org/styles/liberty';
-  static const styleNight = 'https://tiles.openfreemap.org/styles/dark';
+  /// Night: "fiord" (dark blue-grey, readable streets) rather than "dark",
+  /// which was far too black on the iPhone.
+  static const styleNight = 'https://tiles.openfreemap.org/styles/fiord';
 
-  /// TomTom real-time traffic flow tiles (Orbis, raster).
+  /// TomTom live traffic tiles for the whole map, Waze-like: only roads
+  /// slower than usual are coloured (orange to dark red), free-flowing roads
+  /// stay untouched. Classic Traffic API, style `relative-delay`, which works
+  /// with the same key as classic Routing. [dark] is kept for the call sites.
   static String trafficTiles(bool dark) =>
-      'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/{z}/{x}/{y}'
-      '?apiVersion=2&key=$tomtomKey&style=${dark ? 'dark' : 'light'}&tileSize=256';
+      'https://api.tomtom.com/traffic/map/4/tile/flow/relative-delay/{z}/{x}/{y}.png'
+      '?key=$tomtomKey&tileSize=256&thickness=8';
 
   /// Automatic night mode: dark between sunset and sunrise at [at] (the GPS
   /// position, or western France until the first fix).
@@ -30,6 +35,9 @@ class Config {
 
   /// Distance (m) from the route beyond which we are considered off-route.
   static const offRouteMeters = 80.0;
+
+  /// Max wait for one HTTP request (dead zones must not block rerouting).
+  static const httpTimeout = Duration(seconds: 12);
 
   /// Periodic recalculation while navigating, to follow traffic.
   static const rerouteEvery = Duration(minutes: 3);

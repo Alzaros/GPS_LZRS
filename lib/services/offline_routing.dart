@@ -1,0 +1,350 @@
+import 'package:flutter/services.dart';
+import 'package:valhalla_router/valhalla_router.dart';
+
+import '../geo.dart';
+import '../i18n.dart';
+import 'routing.dart';
+
+/// Costing preferences sent to the on-device engine.
+///
+/// `useHighways` goes from 0 (avoid motorways and trunk roads as much as
+/// possible) to 1 (prefer them). Unpaved roads are always excluded. The
+/// `exclude*` flags are the per-trip "sans péage / autoroute / ferry"
+/// choices: hard exclusions (the route fails rather than use them).
+class EngineProfile {
+  final String label;
+  final double useHighways;
+  final double useTolls;
+
+  /// 0 = pure time, 1 = pure distance. A little distance weight keeps routes
+  /// on the direct line through town instead of long fast detours.
+  final double useDistance;
+  final bool shortest;
+  final bool excludeTolls;
+  final bool excludeHighways;
+  final bool excludeFerries;
+  final int alternates;
+  const EngineProfile(
+    this.label, {
+    required this.useHighways,
+    this.useTolls = 0.5,
+    this.useDistance = 0.0,
+    this.shortest = false,
+    this.excludeTolls = false,
+    this.excludeHighways = false,
+    this.excludeFerries = false,
+    this.alternates = 0,
+  });
+
+  /// Rapide: fastest legal route, any road.
+  static const fastest = EngineProfile('Rapide', useHighways: 1.0);
+
+  /// Normal: Valhalla's balanced default, slightly drawn to the direct line.
+  static const normal = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.2);
+
+  /// Shortest distance: only the reference for the "never more than twice
+  /// the distance" rule.
+  static const shortestDistance = EngineProfile('Court', useHighways: 0.5, shortest: true);
+
+  /// Chill, calmest first: from "no big roads at all" to "a few if it saves
+  /// a lot". The route with the least motorway / trunk / N-road within the
+  /// detour slider is kept.
+  static const chill = [
+    EngineProfile('Chill', useHighways: 0.0, useTolls: 0.2, useDistance: 0.3),
+    EngineProfile('Chill', useHighways: 0.0, useTolls: 0.2),
+    EngineProfile('Chill', useHighways: 0.1, useTolls: 0.3),
+    EngineProfile('Chill', useHighways: 0.3, useTolls: 0.4),
+  ];
+
+  /// The same profile with the per-trip exclusions added.
+  EngineProfile withAvoid(RouteAvoid avoid) {
+    if (!avoid.any) return this;
+    final tolls = avoid.tolls, motorways = avoid.motorways, ferries = avoid.ferries;
+    return EngineProfile(
+      label,
+      useHighways: motorways ? 0.0 : useHighways,
+      useTolls: tolls ? 0.0 : useTolls,
+      useDistance: useDistance,
+      shortest: shortest,
+      excludeTolls: excludeTolls || tolls,
+      excludeHighways: excludeHighways || motorways,
+      excludeFerries: excludeFerries || ferries,
+      alternates: alternates,
+    );
+  }
+}
+
+/// Thrown when the engine cannot route these points (outside the installed
+/// region, no road nearby...). The caller falls back to TomTom.
+class OfflineUnavailable implements Exception {
+  final String reason;
+  OfflineUnavailable(this.reason);
+  @override
+  String toString() => 'OfflineUnavailable: $reason';
+}
+
+/// Custom routing engine running on the phone: Valhalla on OpenStreetMap
+/// tiles bundled with the app (Nouvelle-Aquitaine for now).
+class OfflineRouter {
+  final ValhallaRouter _engine;
+  OfflineRouter([ValhallaRouter? engine]) : _engine = engine ?? ValhallaRouter();
+
+  /// True when this build ships routing tiles.
+  Future<bool> isAvailable() => _engine.open();
+
+  /// Main route then alternates (if asked), with legal-speed travel times.
+  /// Streets at [avoid] points are left out (live jams, closures).
+  Future<List<RouteResult>> routes(LatLon from, LatLon to, EngineProfile profile,
+      {List<LatLon> avoid = const []}) async {
+    if (!await _engine.open()) throw OfflineUnavailable('no tiles');
+    final Map<String, dynamic> json;
+    try {
+      json = await _engine.route(buildRouteRequest(from, to, profile, avoid: avoid));
+    } on PlatformException catch (e) {
+      throw OfflineUnavailable(e.message ?? e.code);
+    }
+    final results = <RouteResult>[];
+    try {
+      final trips = [
+        json['trip'] as Map<String, dynamic>,
+        for (final a in (json['alternates'] as List? ?? const [])) (a as Map)['trip'] as Map<String, dynamic>,
+      ];
+      for (final trip in trips) {
+        final shape = ((trip['legs'] as List).first as Map)['shape'] as String;
+        Map<String, dynamic>? attributes;
+        try {
+          attributes = await _engine.traceAttributes(buildAttributesRequest(shape));
+        } catch (_) {
+          attributes = null; // the route is still usable without speed limits
+        }
+        RouteResult parsed;
+        try {
+          parsed = parseTrip(trip, attributes, profile.label);
+        } catch (_) {
+          parsed = parseTrip(trip, null, profile.label); // odd attributes: ignore them
+        }
+        results.add(parsed);
+      }
+    } catch (e) {
+      // Unexpected answer (error JSON, missing fields...).
+      throw OfflineUnavailable('bad engine response: $e');
+    }
+    if (results.isEmpty || results.first.points.length < 2) throw OfflineUnavailable('empty route');
+    return results;
+  }
+
+  static Map<String, dynamic> buildRouteRequest(LatLon from, LatLon to, EngineProfile p,
+          {List<LatLon> avoid = const []}) =>
+      {
+        'locations': [from.toJson(), to.toJson()],
+        if (avoid.isNotEmpty) 'exclude_locations': [for (final a in avoid) a.toJson()],
+        'costing': 'auto',
+        'costing_options': {
+          'auto': {
+            'use_highways': p.useHighways,
+            'use_tolls': p.useTolls,
+            'use_distance': p.useDistance,
+            if (p.shortest) 'shortest': true,
+            'exclude_unpaved': true,
+            'use_tracks': 0.0,
+            'use_living_streets': 0.1,
+            if (p.excludeTolls) 'exclude_tolls': true,
+            if (p.excludeHighways) 'exclude_highways': true,
+            if (p.excludeFerries) ...{'exclude_ferries': true, 'use_ferry': 0.0},
+          },
+        },
+        if (p.alternates > 0) 'alternates': p.alternates,
+        'language': L10n.tomtomLanguage,
+        'units': 'kilometers',
+      };
+
+  /// Road class, speed limit and toll for every edge of a route shape.
+  static Map<String, dynamic> buildAttributesRequest(String shape) => {
+        'encoded_polyline': shape,
+        'shape_match': 'edge_walk',
+        'costing': 'auto',
+        'filters': {
+          'attributes': [
+            'edge.road_class',
+            'edge.names',
+            'edge.speed_limit',
+            'edge.toll',
+            'edge.begin_shape_index',
+            'edge.end_shape_index',
+          ],
+          'action': 'include',
+        },
+      };
+
+  /// Converts a Valhalla trip (single leg) to the app's [RouteResult].
+  static RouteResult parseTrip(Map<String, dynamic> trip, Map<String, dynamic>? attributes, String label) {
+    final leg = (trip['legs'] as List).first as Map<String, dynamic>;
+    final summary = trip['summary'] as Map<String, dynamic>;
+    final points = decodePolyline6(leg['shape'] as String);
+    final cumulated = cumulativeDistances(points);
+    double at(int i) => cumulated.isEmpty ? 0 : cumulated[i.clamp(0, cumulated.length - 1)];
+
+    final maneuvers = <Maneuver>[];
+    final raw = (leg['maneuvers'] as List).cast<Map<String, dynamic>>();
+    for (var i = 0; i < raw.length; i++) {
+      final m = raw[i];
+      final type = (m['type'] as num).toInt();
+      if (type == _roundaboutExit || type == _start || type == _startRight || type == _startLeft) continue;
+      final next = i + 1 < raw.length ? raw[i + 1] : null;
+      maneuvers.add(Maneuver(
+        at((m['begin_shape_index'] as num).toInt()),
+        maneuverName(type, m, next),
+        m['instruction'] as String? ?? '',
+      ));
+    }
+
+    var motorway = 0.0;
+    var major = 0.0;
+    var hasToll = summary['has_toll'] == true;
+    final motorwayRanges = <(double, double)>[];
+    final speedLimits = <SpeedLimitSection>[];
+    for (final e in (attributes?['edges'] as List? ?? const []).cast<Map<String, dynamic>>()) {
+      final start = at((e['begin_shape_index'] as num?)?.toInt() ?? 0);
+      final end = at((e['end_shape_index'] as num?)?.toInt() ?? 0);
+      if (e['toll'] == true) hasToll = true;
+      if (e['road_class'] == 'motorway') {
+        motorway += end - start;
+        _extend(motorwayRanges, start, end);
+      }
+      if (isMajorRoad(e)) major += end - start;
+      final limit = (e['speed_limit'] as num?)?.toInt();
+      // 0 = unknown, 255 = unlimited in Valhalla.
+      if (limit != null && limit > 0 && limit < 255) {
+        final last = speedLimits.isEmpty ? null : speedLimits.last;
+        if (last != null && last.kmh == limit && (last.endMeters - start).abs() < 1) {
+          speedLimits[speedLimits.length - 1] = SpeedLimitSection(last.startMeters, end, limit);
+        } else {
+          speedLimits.add(SpeedLimitSection(start, end, limit));
+        }
+      }
+    }
+
+    final result = RouteResult(
+      label: label,
+      points: points,
+      travelTimeSeconds: (summary['time'] as num).round(),
+      trafficDelaySeconds: 0,
+      lengthMeters: (summary['length'] as num).toDouble() * 1000,
+      motorwayMeters: motorway,
+      hasToll: hasToll,
+      maneuvers: maneuvers,
+      traffic: const [],
+      speedLimits: speedLimits,
+      motorwayRanges: motorwayRanges,
+    );
+    return result
+      ..ownEngine = true
+      ..liveTraffic = false
+      ..majorRoadMeters = major;
+  }
+
+  static final _majorRef = RegExp(r'^\s*[AN]\s?\d');
+
+  /// Motorway, trunk or any road numbered A.. / N..: what Chill avoids.
+  static bool isMajorRoad(Map<String, dynamic> edge) {
+    final cls = edge['road_class'];
+    if (cls == 'motorway' || cls == 'trunk') return true;
+    final names = edge['names'];
+    if (names is List) {
+      for (final n in names) {
+        if (n is String && _majorRef.hasMatch(n)) return true;
+      }
+    }
+    return false;
+  }
+
+  static void _extend(List<(double, double)> ranges, double start, double end) {
+    if (ranges.isNotEmpty && (ranges.last.$2 - start).abs() < 1) {
+      ranges[ranges.length - 1] = (ranges.last.$1, end);
+    } else {
+      ranges.add((start, end));
+    }
+  }
+
+  // Valhalla maneuver types
+  // (https://valhalla.github.io/valhalla/api/turn-by-turn/api-reference/#maneuver-types).
+  static const _start = 1, _startRight = 2, _startLeft = 3;
+  static const _roundaboutEnter = 26, _roundaboutExit = 27;
+
+  /// Maps a Valhalla maneuver to the TomTom names the banner understands
+  /// (see `maneuverIcon` in navigation.dart).
+  static String maneuverName(int type, Map<String, dynamic> m, Map<String, dynamic>? next) {
+    switch (type) {
+      case 4:
+        return 'ARRIVE';
+      case 5:
+        return 'ARRIVE_RIGHT';
+      case 6:
+        return 'ARRIVE_LEFT';
+      case 9:
+      case 23:
+      case 37:
+        return 'KEEP_RIGHT';
+      case 10:
+        return 'TURN_RIGHT';
+      case 11:
+        return 'SHARP_RIGHT';
+      case 12:
+      case 13:
+        return 'MAKE_UTURN';
+      case 14:
+        return 'SHARP_LEFT';
+      case 15:
+        return 'TURN_LEFT';
+      case 16:
+      case 24:
+      case 38:
+        return 'KEEP_LEFT';
+      case 18:
+      case 20:
+        return 'MOTORWAY_EXIT_RIGHT';
+      case 19:
+      case 21:
+        return 'MOTORWAY_EXIT_LEFT';
+      case _roundaboutEnter:
+        return _roundaboutName(m, next);
+      default:
+        return 'STRAIGHT';
+    }
+  }
+
+  /// Roundabout direction from the heading before entering and after the
+  /// exit (traffic turns counter-clockwise in France).
+  static String _roundaboutName(Map<String, dynamic> enter, Map<String, dynamic>? exit) {
+    final before = (enter['bearing_before'] as num?)?.toDouble();
+    final after = (exit?['bearing_after'] as num?)?.toDouble();
+    if (before == null || after == null) return 'ROUNDABOUT_CROSS';
+    final turn = (after - before + 360) % 360; // 0 straight, 90 right, 270 left
+    if (turn < 45 || turn > 315) return 'ROUNDABOUT_CROSS';
+    if (turn <= 135) return 'ROUNDABOUT_RIGHT';
+    if (turn < 225) return 'ROUNDABOUT_BACK';
+    return 'ROUNDABOUT_LEFT';
+  }
+}
+
+/// Decodes a Google-style encoded polyline with 6 decimals (Valhalla format).
+List<LatLon> decodePolyline6(String encoded) {
+  final points = <LatLon>[];
+  var index = 0, lat = 0, lon = 0;
+  int next() {
+    var result = 0, shift = 0, b = 0;
+    do {
+      b = encoded.codeUnitAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    return (result & 1) != 0 ? ~(result >> 1) : result >> 1;
+  }
+
+  while (index < encoded.length) {
+    lat += next();
+    lon += next();
+    points.add(LatLon(lat / 1e6, lon / 1e6));
+  }
+  return points;
+}
