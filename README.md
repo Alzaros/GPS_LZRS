@@ -29,7 +29,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 1. Create a free TomTom key at developer.tomtom.com.
 2. Add it as the `TOMTOMSECRET` repository secret (Settings > Secrets and variables > Actions).
-3. Every push to `main` builds an unsigned `GPS_LZRS.ipa` on a macOS runner and publishes it in **Releases**.
+3. Builds are manual: Actions > "iOS build" > Run workflow. It builds an unsigned `GPS_LZRS.ipa` on a macOS runner and publishes it in **Releases**.
 
 ## Install on iPhone (AltStore)
 

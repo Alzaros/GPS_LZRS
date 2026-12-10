@@ -1,8 +1,7 @@
 name: iOS build (unsigned .ipa for AltStore)
 
+# Manual only: run it from the Actions tab ("Run workflow") when a build is wanted.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:

@@ -12,6 +12,7 @@ import 'navigation.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/routing.dart';
+import 'services/signals.dart';
 
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
@@ -21,7 +22,7 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  final _routing = RoutingService();
+  final _routing = RoutingService(null, SignalsService());
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();
@@ -785,6 +786,12 @@ class _MapScreenState extends State<MapScreen> {
         if (r.trafficDelaySeconds > 60)
           Chip(label: Text('trafic +${formatDuration(r.trafficDelaySeconds)}'), visualDensity: VisualDensity.compact),
         if (r.hasToll) const Chip(label: Text('péage'), visualDensity: VisualDensity.compact),
+        if (r.controls != null)
+          Chip(
+            avatar: const Icon(Icons.traffic, size: 16),
+            label: Text('${r.controls!.signals} feux · ${r.controls!.stops} stops'),
+            visualDensity: VisualDensity.compact,
+          ),
       ]),
       const SizedBox(height: 12),
       SizedBox(
