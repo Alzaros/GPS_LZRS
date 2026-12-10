@@ -33,7 +33,7 @@ def overpass(query: str) -> list:
     for attempt in range(4):
         try:
             req = urllib.request.Request(OVERPASS, data=data, headers={"User-Agent": "gps-lzrs-toll-data"})
-            with urllib.request.urlopen(req, timeout=300) as res:
+            with urllib.request.urlopen(req, timeout=960) as res:
                 return json.load(res)["elements"]
         except Exception as e:  # noqa: BLE001 - retry on any network error
             print(f"  overpass retry {attempt + 1}: {e}", file=sys.stderr)
@@ -75,13 +75,26 @@ def labels(e: dict) -> list:
     return [x for part in out if part for x in re.split(r"[;/]", part)]
 
 
-def fetch_junctions(motorway: str) -> list:
+def fetch_all_junctions() -> dict:
+    """All motorway junctions in France, grouped by motorway ref (one query)."""
     q = (
-        '[out:json][timeout:240];area["ISO3166-1"="FR"][admin_level=2]->.fr;'
-        f'way[highway=motorway][ref~"(^|;| ){motorway}($|;| )"](area.fr);'
-        "node(w)[highway=motorway_junction];out tags;"
+        '[out:json][timeout:900];area["ISO3166-1"="FR"][admin_level=2]->.fr;'
+        "way[highway=motorway][ref](area.fr)->.m;.m out body;"
+        "node(w.m)[highway=motorway_junction];out;"
     )
-    return overpass(q)
+    elements = overpass(q)
+    refs_of_node: dict = {}
+    for e in elements:
+        if e["type"] == "way":
+            refs = [r.strip().replace(" ", "") for r in re.split(r"[;,]", e.get("tags", {}).get("ref", ""))]
+            for n in e.get("nodes", []):
+                refs_of_node.setdefault(n, set()).update(r for r in refs if r)
+    by_motorway: dict = {}
+    for e in elements:
+        if e["type"] == "node":
+            for ref in refs_of_node.get(e["id"], ()):
+                by_motorway.setdefault(ref, []).append(e)
+    return by_motorway
 
 
 def fetch_candidates() -> list:
@@ -107,7 +120,9 @@ def main() -> None:
     print("Fetching toll booths and named junctions in France...")
     everything = fetch_candidates()
     print(f"  {len(everything)} candidates")
-    junctions_cache: dict = {}
+    print("Fetching motorway junctions in France...")
+    junctions_by_motorway = fetch_all_junctions()
+    print(f"  junctions on {len(junctions_by_motorway)} motorways")
     report = []
     for file in FILES:
         path = ASSETS / file
@@ -116,11 +131,7 @@ def main() -> None:
             motorways = net.get("motorways") or []
             net_junctions = []
             for m in motorways:
-                if m not in junctions_cache:
-                    print(f"Fetching junctions on {m}...")
-                    junctions_cache[m] = fetch_junctions(m)
-                    time.sleep(2)
-                net_junctions += junctions_cache[m]
+                net_junctions += junctions_by_motorway.get(m.replace(" ", ""), [])
             for st in net["stations"]:
                 st.pop("lat", None), st.pop("lon", None)
                 st["match"] = "none"
