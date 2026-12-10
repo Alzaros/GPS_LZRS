@@ -44,6 +44,16 @@ class FakeEngine extends ValhallaRouter {
       throw PlatformException(code: 'valhalla');
 }
 
+/// Engine stub answering an error document instead of a trip.
+class OddEngine extends ValhallaRouter {
+  @override
+  Future<bool> open() async => true;
+
+  @override
+  Future<Map<String, dynamic>> route(Map<String, dynamic> request) async =>
+      {'error_code': 442, 'error': 'No path could be found for input'};
+}
+
 /// Minimal Valhalla trip from (46, 0) to (46, 0.1), straight or through
 /// [via].
 Map<String, dynamic> trip({required double seconds, required double km, LatLon via = const LatLon(46.0, 0.05)}) {
@@ -251,6 +261,15 @@ void main() {
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 500);
       expect(tomtomCalls, 1);
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+
+    test('an unexpected engine answer falls back to TomTom', () async {
+      final engine = OddEngine();
+      final client = MockClient((_) async => http.Response(tomtomRoute(500, 46.0), 200));
+      final service = RoutingService(client, null, OfflineRouter(engine));
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      expect(plan.chosen.ownEngine, isFalse);
+      expect(plan.chosen.travelTimeSeconds, 500);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
 
     test('no tiles in this build: TomTom only', () async {

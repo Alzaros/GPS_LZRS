@@ -59,21 +59,33 @@ class OfflineRouter {
     } on PlatformException catch (e) {
       throw OfflineUnavailable(e.message ?? e.code);
     }
-    final trips = [
-      json['trip'] as Map<String, dynamic>,
-      for (final a in (json['alternates'] as List? ?? const [])) (a as Map)['trip'] as Map<String, dynamic>,
-    ];
     final results = <RouteResult>[];
-    for (final trip in trips) {
-      final shape = ((trip['legs'] as List).first as Map)['shape'] as String;
-      Map<String, dynamic>? attributes;
-      try {
-        attributes = await _engine.traceAttributes(buildAttributesRequest(shape));
-      } on PlatformException {
-        attributes = null; // the route is still usable without speed limits
+    try {
+      final trips = [
+        json['trip'] as Map<String, dynamic>,
+        for (final a in (json['alternates'] as List? ?? const [])) (a as Map)['trip'] as Map<String, dynamic>,
+      ];
+      for (final trip in trips) {
+        final shape = ((trip['legs'] as List).first as Map)['shape'] as String;
+        Map<String, dynamic>? attributes;
+        try {
+          attributes = await _engine.traceAttributes(buildAttributesRequest(shape));
+        } catch (_) {
+          attributes = null; // the route is still usable without speed limits
+        }
+        RouteResult parsed;
+        try {
+          parsed = parseTrip(trip, attributes, profile.label);
+        } catch (_) {
+          parsed = parseTrip(trip, null, profile.label); // odd attributes: ignore them
+        }
+        results.add(parsed);
       }
-      results.add(parseTrip(trip, attributes, profile.label));
+    } catch (e) {
+      // Unexpected answer (error JSON, missing fields...).
+      throw OfflineUnavailable('bad engine response: $e');
     }
+    if (results.isEmpty || results.first.points.length < 2) throw OfflineUnavailable('empty route');
     return results;
   }
 

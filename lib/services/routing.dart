@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../config.dart';
@@ -153,6 +154,9 @@ class RoutingService {
         return await _planOwnEngine(offline, from, to, mode, maxDetourMinutes);
       } on OfflineUnavailable {
         // Outside the installed region: TomTom below.
+      } catch (e, st) {
+        // Never leave the driver without a route because of our engine.
+        debugPrint('Own engine failed, TomTom fallback: $e\n$st');
       }
     }
     if (mode == RouteMode.normal) {
@@ -325,7 +329,9 @@ class RoutingService {
       'instructionsType': ['text'],
       'language': ['fr-FR'],
     });
-    final res = await _client.post(uri, headers: {'Content-Type': 'application/json'}, body: body);
+    final res = await _client
+        .post(uri, headers: {'Content-Type': 'application/json'}, body: body)
+        .timeout(Config.httpTimeout);
     if (res.statusCode != 200) throw RoutingException('Reconstruction impossible (${res.statusCode}).');
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
   }
@@ -338,7 +344,12 @@ class RoutingService {
     routes.sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)));
     final signals = _signals;
     if (signals == null || routes.length < 2) return routes.first;
-    final counts = await signals.count([for (final r in routes) r.points]);
+    List<ControlCount>? counts;
+    try {
+      counts = await signals.count([for (final r in routes) r.points]);
+    } catch (_) {
+      counts = null; // Overpass unreachable: live time alone
+    }
     if (counts == null) return routes.first;
     for (var i = 0; i < routes.length; i++) {
       routes[i].controls = counts[i];
@@ -387,7 +398,7 @@ class RoutingService {
       'instructionsType': ['text'],
       'language': ['fr-FR'],
     });
-    var res = await _client.get(classic);
+    var res = await _client.get(classic).timeout(Config.httpTimeout);
 
     // 2) Fall back to the Orbis API if the key only has access to it.
     if (res.statusCode == 403 || res.statusCode == 404) {
@@ -396,7 +407,7 @@ class RoutingService {
         'apiVersion': ['2'],
         'traffic': ['live'],
       });
-      res = await _client.get(orbis);
+      res = await _client.get(orbis).timeout(Config.httpTimeout);
     }
     if (res.statusCode != 200) {
       throw RoutingException('Calcul impossible (${res.statusCode}).');

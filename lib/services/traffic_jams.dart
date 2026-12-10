@@ -56,7 +56,7 @@ class TrafficJamsService {
       'categoryFilter': '6,8',
       'timeValidityFilter': 'present',
     });
-    final res = await _client.get(uri);
+    final res = await _client.get(uri).timeout(Config.httpTimeout);
     if (res.statusCode != 200) return const [];
     return parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
   }

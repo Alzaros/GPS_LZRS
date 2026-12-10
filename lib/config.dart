@@ -23,6 +23,9 @@ class Config {
   /// Distance (m) from the route beyond which we are considered off-route.
   static const offRouteMeters = 80.0;
 
+  /// Max wait for one HTTP request (dead zones must not block rerouting).
+  static const httpTimeout = Duration(seconds: 12);
+
   /// Periodic recalculation while navigating, to follow traffic.
   static const rerouteEvery = Duration(minutes: 3);
 }
