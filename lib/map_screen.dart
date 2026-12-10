@@ -92,6 +92,9 @@ class _MapScreenState extends State<MapScreen> {
   Place? _destination;
   RoutePlan? _plan;
   int _routeRequest = 0;
+
+  /// Per-trip options (unticked for each new destination).
+  RouteAvoid _avoid = const RouteAvoid();
   bool _searching = false;
   String? _searchMessage;
   bool _loading = false;
@@ -348,6 +351,18 @@ class _MapScreenState extends State<MapScreen> {
         lineJoin: 'round',
       ),
     );
+    // Slowed-down stretches of the route, drawn over it in red.
+    await map.addGeoJsonSource('route-traffic', _linesOf(const []));
+    await map.addLineLayer(
+      'route-traffic',
+      'route-traffic-layer',
+      const LineLayerProperties(
+        lineColor: '#E53935',
+        lineWidth: 6,
+        lineCap: 'round',
+        lineJoin: 'round',
+      ),
+    );
     if (Demo.enabled) {
       await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
       await map.addCircleLayer(
@@ -364,6 +379,39 @@ class _MapScreenState extends State<MapScreen> {
     }
     await _drawRoute();
   }
+
+  /// The jammed parts of [r] (TomTom traffic sections with a delay).
+  static List<List<LatLon>> _jamStretches(RouteResult? r) {
+    if (r == null) return const [];
+    final out = <List<LatLon>>[];
+    for (final t in r.traffic) {
+      final end = t.endMeters;
+      if (end == null || end <= t.startMeters || t.delaySeconds < 30) continue;
+      final part = <LatLon>[];
+      for (var i = 0; i < r.points.length; i++) {
+        if (r.cumulated[i] >= t.startMeters && r.cumulated[i] <= end) part.add(r.points[i]);
+      }
+      if (part.length >= 2) out.add(part);
+    }
+    return out;
+  }
+
+  Map<String, dynamic> _linesOf(List<List<LatLon>> lines) => {
+    'type': 'FeatureCollection',
+    'features': [
+      for (final l in lines)
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {
+            'type': 'LineString',
+            'coordinates': [
+              for (final p in l) [p.lon, p.lat],
+            ],
+          },
+        },
+    ],
+  };
 
   Map<String, dynamic> _linesGeoJson(List<RouteResult> routes) => {
     'type': 'FeatureCollection',
@@ -399,6 +447,7 @@ class _MapScreenState extends State<MapScreen> {
         : plan.options.where((r) => !identical(r, plan.chosen)).toList();
     await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
+    await map.setGeoJsonSource('route-traffic', _linesOf(_jamStretches(plan?.chosen)));
   }
 
   Future<void> _fitRoute(RouteResult r) async {
@@ -476,6 +525,7 @@ class _MapScreenState extends State<MapScreen> {
       _tollPlan = null;
       _tollAlerted.clear();
       _destination = place;
+      _avoid = const RouteAvoid();
       _results = [];
       _searchCtrl.text = place.name;
     });
@@ -502,6 +552,7 @@ class _MapScreenState extends State<MapScreen> {
         mode: _mode,
         maxDetourMinutes: _detourMinutes,
         alternatives: !_navigating,
+        avoid: _avoid,
       );
       // Destination cleared or changed meanwhile: drop this result.
       if (!mounted || request != _routeRequest || _destination != to) return;
@@ -549,6 +600,7 @@ class _MapScreenState extends State<MapScreen> {
       _tollPlan = null;
       _tollSaverOn = false;
       _tollDismissed = false;
+      _avoid = const RouteAvoid();
       _searchCtrl.clear();
     });
     _drawRoute();
@@ -672,6 +724,7 @@ class _MapScreenState extends State<MapScreen> {
         to.position,
         mode: _mode,
         maxDetourMinutes: _detourMinutes,
+        avoid: _avoid,
       );
       if (!mounted || !_navigating) return;
       final current = _plan?.chosen;
@@ -1975,6 +2028,8 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
           const SizedBox(height: 8),
+          _buildAvoidOptions(),
+          const SizedBox(height: 4),
           Wrap(
             spacing: 8,
             runSpacing: 4,
@@ -2033,6 +2088,30 @@ class _MapScreenState extends State<MapScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  /// Per-trip ticks: no tolls, no motorways, no ferries (e.g. the Royan bac).
+  Widget _buildAvoidOptions() {
+    Widget chip(String label, bool on, RouteAvoid Function(bool) next) => FilterChip(
+          label: Text(label),
+          selected: on,
+          visualDensity: VisualDensity.compact,
+          onSelected: _loading
+              ? null
+              : (v) {
+                  setState(() => _avoid = next(v));
+                  _computeRoute();
+                },
+        );
+    return Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      children: [
+        chip(tr('Sans péage', 'No tolls'), _avoid.tolls, (v) => _avoid.copyWith(tolls: v)),
+        chip(tr('Sans autoroute', 'No motorways'), _avoid.motorways, (v) => _avoid.copyWith(motorways: v)),
+        chip(tr('Sans ferry', 'No ferries'), _avoid.ferries, (v) => _avoid.copyWith(ferries: v)),
+      ],
     );
   }
 

@@ -36,6 +36,10 @@ class EngineProfile {
     this.alternates = 0,
   });
 
+  /// This profile with the driver's per-trip avoid ticks applied.
+  /// Stub for now: the engine thread maps it onto the Valhalla costing.
+  EngineProfile withAvoid(RouteAvoid avoid) => this;
+
   /// Rapide: fastest legal route, any road.
   static const fastest = EngineProfile('Rapide', useHighways: 1.0);
 

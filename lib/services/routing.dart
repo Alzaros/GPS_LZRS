@@ -24,7 +24,40 @@ class TrafficSection {
   final double startMeters;
   final int delaySeconds;
   final String kind; // JAM, ROAD_WORK, ACCIDENT, ROAD_CLOSURE
-  const TrafficSection(this.startMeters, this.delaySeconds, this.kind);
+
+  /// End of the slowed-down stretch, when known (drawn in red on the route).
+  final double? endMeters;
+  const TrafficSection(this.startMeters, this.delaySeconds, this.kind, [this.endMeters]);
+}
+
+/// Roads the driver ticked off for this trip.
+class RouteAvoid {
+  final bool tolls;
+  final bool motorways;
+  final bool ferries;
+  const RouteAvoid({this.tolls = false, this.motorways = false, this.ferries = false});
+
+  bool get any => tolls || motorways || ferries;
+
+  RouteAvoid copyWith({bool? tolls, bool? motorways, bool? ferries}) => RouteAvoid(
+        tolls: tolls ?? this.tolls,
+        motorways: motorways ?? this.motorways,
+        ferries: ferries ?? this.ferries,
+      );
+
+  /// TomTom Routing `avoid` values.
+  List<String> get tomtom => [
+        if (tolls) 'tollRoads',
+        if (motorways) 'motorways',
+        if (ferries) 'ferries',
+      ];
+
+  @override
+  bool operator ==(Object other) =>
+      other is RouteAvoid && other.tolls == tolls && other.motorways == motorways && other.ferries == ferries;
+
+  @override
+  int get hashCode => Object.hash(tolls, motorways, ferries);
 }
 
 /// Legal speed limit on a stretch of the route.
@@ -151,6 +184,9 @@ class RoutingService {
   static const requestTimeout = Duration(seconds: 20);
 
   final http.Client _client;
+
+  /// Roads to avoid for the plan being computed (set by [plan]).
+  RouteAvoid _avoid = const RouteAvoid();
   final SignalsService? _signals;
   final OfflineRouter? _offline;
   final TrafficJamsService? _jams;
@@ -177,13 +213,17 @@ class RoutingService {
     required RouteMode mode,
     required int maxDetourMinutes,
     bool alternatives = false,
+    RouteAvoid avoid = const RouteAvoid(),
   }) async {
-    if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives);
+    if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives, avoid: avoid);
+    _avoid = avoid;
     final offline = _offline;
     RoutePlan? noTraffic;
-    if (offline != null && await offline.isAvailable()) {
+    // Until EngineProfile.withAvoid is real, ticked options go to TomTom,
+    // which honours them (engine thread: drop `!avoid.any` once it is).
+    if (offline != null && !avoid.any && await offline.isAvailable()) {
       try {
-        final own = await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives);
+        final own = await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives, avoid);
         // Alban wants live-traffic times only: an engine route TomTom could
         // not put traffic on is kept for offline use, TomTom is tried first.
         // The other choices offered must have live traffic too.
@@ -250,11 +290,13 @@ class RoutingService {
   /// Throws [OfflineUnavailable] when the engine cannot route these points.
   Future<RoutePlan> _planOwnEngine(
       OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes,
-      [bool alternatives = false]) async {
+      [bool alternatives = false, RouteAvoid avoid = const RouteAvoid()]) async {
+    // TODO(engine thread): map [avoid] onto the Valhalla costing (use_tolls,
+    // use_highways, use_ferry). Until then the TomTom requests made here honour it.
     switch (mode) {
       case RouteMode.normal:
-        final raw = (await engine.routes(from, to, EngineProfile.normal)).first;
-        final normal = await _bypassJams(engine, from, to, raw, EngineProfile.normal);
+        final raw = (await engine.routes(from, to, EngineProfile.normal.withAvoid(avoid))).first;
+        final normal = await _bypassJams(engine, from, to, raw, EngineProfile.normal.withAvoid(avoid));
         if (!alternatives) return RoutePlan(normal, normal);
         // Before departure only: TomTom's live-traffic alternatives as other
         // choices (one request, no reconstruction, so the quota is safe).
@@ -263,10 +305,10 @@ class RoutingService {
         return RoutePlan(normal, normal, _others(others, normal));
 
       case RouteMode.fast:
-        final ownRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
+        final ownRaw = (await engine.routes(from, to, EngineProfile.fastest.withAvoid(avoid))).first;
         final results = await Future.wait([
           _withTraffic(ownRaw),
-          _avoidingJams(engine, from, to, ownRaw, EngineProfile.fastest),
+          _avoidingJams(engine, from, to, ownRaw, EngineProfile.fastest.withAvoid(avoid)),
           // TomTom's own live-traffic alternatives compete with ours.
           _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
               .then<List<RouteResult>?>((r) => r, onError: (_) => null),
@@ -280,15 +322,15 @@ class RoutingService {
         return RoutePlan(best, best, _others(candidates, best));
 
       case RouteMode.chill:
-        final fastestRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
+        final fastestRaw = (await engine.routes(from, to, EngineProfile.fastest.withAvoid(avoid))).first;
         if (maxDetourMinutes <= 0) {
-          final fastest = await _bypassJams(engine, from, to, fastestRaw, EngineProfile.fastest);
+          final fastest = await _bypassJams(engine, from, to, fastestRaw, EngineProfile.fastest.withAvoid(avoid));
           if (!alternatives) return RoutePlan(fastest, fastest);
           final others = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
               .then<List<RouteResult>>((r) => r, onError: (_) => const <RouteResult>[]);
           return RoutePlan(fastest, fastest, _others(others, fastest));
         }
-        final profiles = EngineProfile.chill;
+        final profiles = [for (final p in EngineProfile.chill) p.withAvoid(avoid)];
         final variants = await Future.wait([for (final p in profiles) _tryEngine(engine, from, to, p)]);
         // Fastest first, then the variants from calmest to least calm.
         final unique = distinctRoutes([fastestRaw, ...variants.whereType<RouteResult>()]);
@@ -476,7 +518,7 @@ class RoutingService {
       throw RoutingException(tr('Clé TomTom manquante dans ce build.', 'TomTom key missing in this build.'));
     }
     final locations = '${from.lat},${from.lon}:${to.lat},${to.lon}';
-    final avoid = ['unpavedRoads', ...extraAvoid];
+    final avoid = {'unpavedRoads', ...extraAvoid, ..._avoid.tomtom}.toList();
     final common = <String, List<String>>{
       'key': [Config.tomtomKey],
       'routeType': [routeType],
@@ -552,6 +594,7 @@ class RoutingService {
             at(start),
             (m['delayInSeconds'] as num?)?.toInt() ?? 0,
             (m['simpleCategory'] as String? ?? 'JAM').toUpperCase(),
+            at(end),
           ));
         case 'SPEED_LIMIT':
         case 'SPEEDLIMIT':
