@@ -85,6 +85,54 @@ String encodePolyline6(List<LatLon> points) {
   return out.toString();
 }
 
+String tomtomRoute(int seconds, double lat, {int delay = 0}) => jsonEncode({
+      'routes': [
+        {
+          'summary': {'lengthInMeters': 7900, 'travelTimeInSeconds': seconds, 'trafficDelayInSeconds': delay},
+          'legs': [
+            {
+              'points': [
+                {'latitude': 46.0, 'longitude': 0.0},
+                {'latitude': lat, 'longitude': 0.05},
+                {'latitude': 46.0, 'longitude': 0.1},
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+/// TomTom stub: a 600 s jam on the straight road at latitude 46; route
+/// reconstruction answers [detourSeconds] for routes passing north of it
+/// (latitude > 46.001) and [mainSeconds] otherwise.
+MockClient jamClient({required int mainSeconds, required int mainDelay, required int detourSeconds}) =>
+    MockClient((req) async {
+      if (req.url.path.contains('incidentDetails')) {
+        return http.Response(
+            jsonEncode({
+              'incidents': [
+                {
+                  'geometry': {
+                    'type': 'LineString',
+                    'coordinates': [
+                      for (var i = 0; i <= 10; i++) [0.03 + i * 0.004, 46.0],
+                    ],
+                  },
+                  'properties': {'iconCategory': 6, 'magnitudeOfDelay': 3, 'delay': 600},
+                },
+              ],
+            }),
+            200);
+      }
+      if (req.method == 'POST') {
+        final viaLat = ((jsonDecode(req.body) as Map)['supportingPoints'] as List)[1]['latitude'] as num;
+        return viaLat > 46.001
+            ? http.Response(tomtomRoute(detourSeconds, 46.003), 200)
+            : http.Response(tomtomRoute(mainSeconds, 46.0, delay: mainDelay), 200);
+      }
+      return http.Response(tomtomRoute(mainSeconds + 100, 46.0, delay: mainDelay), 200); // TomTom alternatives
+    });
+
 void main() {
   test('polyline6 round trip', () {
     const pts = [LatLon(46.3237, -0.4588), LatLon(45.7464, -0.6333)];
@@ -249,50 +297,39 @@ void main() {
       }
     });
 
+    test('Normal drives 5 more minutes on empty streets rather than wait 10 in a jam', () async {
+      final engine = FakeEngine(
+        {0.5: trip(seconds: 600, km: 7.7)},
+        tripAvoidingJams: trip(seconds: 700, km: 8, via: const LatLon(46.003, 0.05)),
+      );
+      final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 1500);
+      final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
+      final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
+          mode: RouteMode.normal, maxDetourMinutes: 10);
+      expect(plan.chosen.travelTimeSeconds, 1500);
+      expect(jamAwareSeconds(plan.chosen), lessThan(1800));
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+
+    test('Chill also bypasses a jam on its calm route', () async {
+      final engine = FakeEngine(
+        {1.0: trip(seconds: 500, km: 7.7), 0.0: trip(seconds: 600, km: 7.8, via: const LatLon(45.999, 0.05))},
+        tripAvoidingJams: trip(seconds: 700, km: 8, via: const LatLon(46.003, 0.05)),
+      );
+      final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 1000);
+      final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
+      final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
+          mode: RouteMode.chill, maxDetourMinutes: 10);
+      expect(plan.chosen.travelTimeSeconds, 1000);
+      final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));
+      expect(((avoided['costing_options'] as Map)['auto'] as Map)['use_highways'], 0.0);
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+
     test('Rapide takes the small streets around a jam when TomTom says they are faster', () async {
       final engine = FakeEngine(
         {1.0: trip(seconds: 600, km: 7.7)},
         tripAvoidingJams: trip(seconds: 700, km: 8, via: const LatLon(46.003, 0.05)),
       );
-      String tomtomRoute(int seconds, double lat) => jsonEncode({
-            'routes': [
-              {
-                'summary': {'lengthInMeters': 7900, 'travelTimeInSeconds': seconds, 'trafficDelayInSeconds': 0},
-                'legs': [
-                  {
-                    'points': [
-                      {'latitude': 46.0, 'longitude': 0.0},
-                      {'latitude': lat, 'longitude': 0.05},
-                      {'latitude': 46.0, 'longitude': 0.1},
-                    ],
-                  },
-                ],
-              },
-            ],
-          });
-      final client = MockClient((req) async {
-        if (req.url.path.contains('incidentDetails')) {
-          return http.Response(
-              jsonEncode({
-                'incidents': [
-                  {
-                    'geometry': {
-                      'type': 'LineString',
-                      'coordinates': [for (var i = 0; i <= 10; i++) [0.03 + i * 0.004, 46.0]],
-                    },
-                    'properties': {'iconCategory': 6, 'magnitudeOfDelay': 3, 'delay': 600},
-                  },
-                ],
-              }),
-              200);
-        }
-        if (req.method == 'POST') {
-          // Reconstruction: the main road is jammed (+10 min), the detour is empty.
-          final viaLat = ((jsonDecode(req.body) as Map)['supportingPoints'] as List)[1]['latitude'] as num;
-          return viaLat > 46.001 ? http.Response(tomtomRoute(720, 46.003), 200) : http.Response(tomtomRoute(1200, 46.0), 200);
-        }
-        return http.Response(tomtomRoute(1150, 46.0), 200); // TomTom's own alternatives
-      });
+      final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 720);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
           mode: RouteMode.fast, maxDetourMinutes: 10);

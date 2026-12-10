@@ -9,6 +9,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Own routing engine (Nouvelle-Aquitaine)**: [Valhalla](https://github.com/valhalla/valhalla) runs on the iPhone on an OpenStreetMap road graph bundled in the app, so the road choice follows our own preferences and works without a connection. When online, TomTom adds live traffic (travel time, jams, speed limits, guidance) along exactly those roads (route reconstruction). Outside the region, or if the engine fails, TomTom routing is used as before. The route card shows "moteur LZRS" when our engine chose the roads.
   - Rapide: our fastest route, plus a variant that leaves out the streets TomTom reports as jammed or closed on it (TomTom Traffic Incidents, used per request and never stored), compete with TomTom's live-traffic alternatives; live travel time decides, then the traffic-light tie-break. This finds the empty side streets around a jam.
   - Normal: Valhalla's balanced costing.
+  - In every mode, minutes stuck in traffic count double when comparing routes (better to drive 10 more minutes than wait 10 in a jam), and when the chosen route is jammed, a variant avoiding the jammed streets is tried.
   - Chill: three variants from "no motorway or trunk road at all" to "a few", always without unpaved roads; the calmest one within the detour slider wins.
 - **Route modes**, picked on the route card before each trip (last choice remembered):
   - **Rapide**: minimal travel time with live traffic, any road; TomTom alternatives compared, rerouting every minute.

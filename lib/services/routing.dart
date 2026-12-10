@@ -185,14 +185,15 @@ class RoutingService {
       OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes) async {
     switch (mode) {
       case RouteMode.normal:
-        final normal = await _withTraffic((await engine.routes(from, to, EngineProfile.normal)).first);
+        final raw = (await engine.routes(from, to, EngineProfile.normal)).first;
+        final normal = await _bypassJams(engine, from, to, raw, EngineProfile.normal);
         return RoutePlan(normal, normal);
 
       case RouteMode.fast:
         final ownRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
         final results = await Future.wait([
           _withTraffic(ownRaw),
-          _avoidingJams(engine, from, to, ownRaw),
+          _avoidingJams(engine, from, to, ownRaw, EngineProfile.fastest),
           // TomTom's own live-traffic alternatives compete with ours.
           _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
               .then<List<RouteResult>?>((r) => r, onError: (_) => null),
@@ -208,35 +209,58 @@ class RoutingService {
       case RouteMode.chill:
         final fastestRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
         if (maxDetourMinutes <= 0) {
-          final fastest = await _withTraffic(fastestRaw);
+          final fastest = await _bypassJams(engine, from, to, fastestRaw, EngineProfile.fastest);
           return RoutePlan(fastest, fastest);
         }
-        final variants = await Future.wait([
-          for (final p in EngineProfile.chill) _tryEngine(engine, from, to, p),
-        ]);
+        final profiles = EngineProfile.chill;
+        final variants = await Future.wait([for (final p in profiles) _tryEngine(engine, from, to, p)]);
         // Fastest first, then the variants from calmest to least calm.
         final unique = distinctRoutes([fastestRaw, ...variants.whereType<RouteResult>()]);
         final withTraffic = await Future.wait(unique.map(_withTraffic));
         final fastest = withTraffic.first;
-        final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
-        final calmest = withTraffic.skip(1).where((r) => r.travelTimeSeconds <= limit).firstOrNull;
-        return RoutePlan(calmest ?? fastest, fastest);
+        final limit = jamAwareSeconds(fastest) + maxDetourMinutes * 60;
+        final calmIndex = withTraffic.indexWhere((r) => jamAwareSeconds(r) <= limit, 1);
+        if (calmIndex < 0) return RoutePlan(fastest, fastest);
+        final calm = withTraffic[calmIndex];
+        final rawCalm = unique[calmIndex];
+        final profile = profiles[variants.indexWhere((v) => identical(v, rawCalm))];
+        return RoutePlan(await _bypassJamsOn(engine, from, to, calm, profile), fastest);
     }
   }
 
-  /// Rapide: our fastest route again, with the streets that TomTom reports
-  /// as jammed or closed along [main] left out, so small empty streets
-  /// around a jam get a chance. Its live travel time (TomTom) then decides.
-  /// Null when there is no jam on [main] or no live travel time.
-  Future<RouteResult?> _avoidingJams(OfflineRouter engine, LatLon from, LatLon to, RouteResult main) async {
+  /// [raw] with live traffic, or its jam-avoiding variant when that one is
+  /// better by [jamAwareSeconds].
+  Future<RouteResult> _bypassJams(
+      OfflineRouter engine, LatLon from, LatLon to, RouteResult raw, EngineProfile profile) async {
+    final results = await Future.wait([_withTraffic(raw), _avoidingJams(engine, from, to, raw, profile)]);
+    return _better(results[0]!, results[1]);
+  }
+
+  /// Same as [_bypassJams] for a route that already has live traffic: only
+  /// looks for a detour when it is actually slowed down.
+  Future<RouteResult> _bypassJamsOn(
+      OfflineRouter engine, LatLon from, LatLon to, RouteResult route, EngineProfile profile) async {
+    if (route.trafficDelaySeconds < 60) return route;
+    return _better(route, await _avoidingJams(engine, from, to, route, profile));
+  }
+
+  static RouteResult _better(RouteResult main, RouteResult? detour) =>
+      detour != null && jamAwareSeconds(detour) < jamAwareSeconds(main) ? detour : main;
+
+  /// Our route again with the same [profile], with the streets that TomTom
+  /// reports as jammed or closed along [main] left out, so small empty
+  /// streets around a jam get a chance. Its live travel time (TomTom) then
+  /// decides. Null when there is no jam on [main] or no live travel time.
+  Future<RouteResult?> _avoidingJams(
+      OfflineRouter engine, LatLon from, LatLon to, RouteResult main, EngineProfile profile) async {
     final jamsService = _jams;
     if (jamsService == null || Config.tomtomKey.isEmpty) return null;
     try {
       final avoid = jamExclusions(await jamsService.around(main.points), main.points);
       if (avoid.isEmpty) return null;
-      final raw = (await engine.routes(from, to, EngineProfile.fastest, avoid: avoid)).first;
+      final raw = (await engine.routes(from, to, profile, avoid: avoid)).first;
       final r = await _withTraffic(raw);
-      // Without live traffic, its legal-speed time cannot beat the main route fairly.
+      // Without live traffic, its legal-speed time cannot be compared fairly.
       return identical(r, raw) ? null : r;
     } catch (_) {
       return null;
@@ -306,11 +330,12 @@ class RoutingService {
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
   }
 
-  /// Rapide mode: compares alternatives on live travel time plus a small
+  /// Rapide mode: compares alternatives on live travel time (minutes in
+  /// jams counted double, see [jamAwareSeconds]) plus a small
   /// penalty per traffic light and stop sign, so a route that is 1 min
   /// shorter on paper but crosses many lights loses to a smoother one.
   Future<RouteResult> _pickFastest(List<RouteResult> routes) async {
-    routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+    routes.sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)));
     final signals = _signals;
     if (signals == null || routes.length < 2) return routes.first;
     final counts = await signals.count([for (final r in routes) r.points]);
@@ -318,7 +343,7 @@ class RoutingService {
     for (var i = 0; i < routes.length; i++) {
       routes[i].controls = counts[i];
     }
-    int score(RouteResult r) => r.travelTimeSeconds + (r.controls?.penaltySeconds ?? 0);
+    int score(RouteResult r) => jamAwareSeconds(r) + (r.controls?.penaltySeconds ?? 0);
     return (routes..sort((a, b) => score(a).compareTo(score(b)))).first;
   }
 
@@ -455,6 +480,11 @@ class RoutingService {
     );
   }
 }
+
+/// Travel time where every minute stuck in traffic counts double: Alban
+/// would rather drive 10 more minutes on empty small roads than wait 10
+/// minutes in a jam.
+int jamAwareSeconds(RouteResult r) => r.travelTimeSeconds + r.trafficDelaySeconds;
 
 /// Chill choice: the route with the least motorway (in 5% buckets, then the
 /// quickest) among those costing at most [maxDetourMinutes] more than

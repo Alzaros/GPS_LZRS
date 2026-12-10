@@ -6,6 +6,11 @@ name: Routing tiles (Nouvelle-Aquitaine)
 # Manual only: run it when the road data should be refreshed (monthly is plenty).
 on:
   workflow_dispatch:
+  # TEMPORARY: workflow_dispatch only works once this file is on main, so the
+  # first graph is built from the PR branch. Remove before merging.
+  push:
+    branches: [claude/project-thread-ek7jl7]
+    paths: [.github/workflows/routing-tiles.yml, tool/build_routing_tiles.sh]
 
 concurrency:
   group: routing-tiles
