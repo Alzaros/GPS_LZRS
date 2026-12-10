@@ -6,8 +6,6 @@ import PackageDescription
 // small Objective-C++ bridge (Sources/ValhallaObjc, copied unchanged) are used:
 // depending on the whole valhalla-mobile package pulled several extra Swift
 // packages and package plugins whose resolution hung on the CI runner.
-let valhallaMobileVersion = "0.6.6"
-
 let package = Package(
     name: "valhalla_router",
     platforms: [
@@ -20,10 +18,11 @@ let package = Package(
         .package(name: "FlutterFramework", path: "../FlutterFramework")
     ],
     targets: [
+        // Downloaded by tool/fetch_valhalla_engine.sh (not in git): letting
+        // Xcode download it hung the CI build.
         .binaryTarget(
             name: "ValhallaWrapper",
-            url: "https://github.com/Rallista/valhalla-mobile/releases/download/\(valhallaMobileVersion)/valhalla-wrapper.xcframework.zip",
-            checksum: "b28e73f6d314fa7fea9f27f1ce8683867f3afec920411d35dddeb8419bbc5518"
+            path: "Frameworks/valhalla-wrapper.xcframework"
         ),
         .target(
             name: "ValhallaObjc",

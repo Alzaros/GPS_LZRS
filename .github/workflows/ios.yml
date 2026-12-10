@@ -49,15 +49,19 @@ jobs:
             exit 1
           fi
 
-      # Resolve Swift packages on their own, with the system git and visible
-      # logs: inside "flutter build" the resolution was silent and hit the
-      # job timeout once.
+      - name: Fetch Valhalla engine
+        run: tool/fetch_valhalla_engine.sh
+
+      # Resolve Swift packages on their own step with a time limit, so a hang
+      # shows up quickly with the downloaded state listed.
       - name: Resolve Swift packages
         timeout-minutes: 25
         run: |
-          flutter build ios --config-only --release --no-codesign
-          xcodebuild -resolvePackageDependencies \
-            -workspace ios/Runner.xcworkspace -scheme Runner -scmProvider system
+          if ! perl -e 'alarm shift; exec @ARGV' 900 flutter build ios --config-only --release --no-codesign; then
+            echo "::error::Swift package resolution did not finish in 15 min"
+            find ~/Library/Developer/Xcode/DerivedData -maxdepth 4 -path '*SourcePackages*' 2>/dev/null | head -50
+            exit 1
+          fi
 
       - name: Build iOS (no codesign)
         env:
