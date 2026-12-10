@@ -718,8 +718,15 @@ class _MapScreenState extends State<MapScreen> {
   void _checkTollStops() {
     final plan = _tollPlan, pos = _position;
     if (!_tollSaverOn || plan == null || pos == null) return;
+    final route = _plan?.chosen;
+    final g = _guidance;
     for (final s in plan.stops) {
       if (_tollAlerted.contains(s.index)) continue;
+      // Skip exits already behind us on the current route.
+      if (route != null && g != null &&
+          projectOnPolyline(s.position, route.points).alongMeters < g.alongMeters) {
+        continue;
+      }
       if (distanceMeters(pos, s.position) < 1500) {
         _tollAlerted.add(s.index);
         _beep();
@@ -736,7 +743,18 @@ class _MapScreenState extends State<MapScreen> {
   /// Suggestion card: "Économiser 3,40 € (+12 min)" with accept / ignore.
   Widget? _buildTollSaver() {
     final plan = _tollPlan;
-    if (plan == null || (_tollDismissed && !_tollSaverOn)) return null;
+    if (plan == null) return null;
+    if (_tollDismissed && !_tollSaverOn) {
+      // No more prompting this trip, just a discreet way to turn it on.
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          onPressed: () => setState(() => _tollSaverOn = true),
+          icon: const Icon(Icons.savings_outlined, size: 18),
+          label: Text('Péage malin (${_euros(plan.saving)})'),
+        ),
+      );
+    }
     final names = plan.stops.map((s) => s.name).join(', ');
     return Container(
       margin: const EdgeInsets.only(top: 8),
@@ -1355,6 +1373,16 @@ class _MapScreenState extends State<MapScreen> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
+              ),
+            if (_tollPlan != null)
+              IconButton(
+                isSelected: _tollSaverOn,
+                icon: const Icon(Icons.savings_outlined),
+                selectedIcon: const Icon(Icons.savings),
+                tooltip: _tollSaverOn
+                    ? 'Désactiver le péage malin'
+                    : 'Activer le péage malin (${_euros(_tollPlan!.saving)})',
+                onPressed: () => setState(() => _tollSaverOn = !_tollSaverOn),
               ),
             PopupMenuButton<RouteMode>(
               tooltip: 'Changer de mode',
