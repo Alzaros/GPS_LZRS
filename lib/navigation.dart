@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'geo.dart';
+import 'i18n.dart';
 import 'services/routing.dart';
 
 /// Guidance state computed from the position and the route.
@@ -79,12 +80,12 @@ IconData maneuverIcon(String? maneuver) {
 String trafficLabel(String kind) {
   switch (kind) {
     case 'ROAD_WORK':
-      return 'Travaux';
+      return tr('Travaux', 'Road works');
     case 'ROAD_CLOSURE':
-      return 'Route fermée';
+      return tr('Route fermée', 'Road closed');
     case 'ACCIDENT':
-      return 'Accident';
+      return tr('Accident', 'Accident');
     default:
-      return 'Bouchon';
+      return tr('Bouchon', 'Traffic jam');
   }
 }

@@ -38,6 +38,10 @@ class SettingsStore {
   Future<String> themeMode() async => (await _p).getString('theme_mode') ?? 'auto';
   Future<void> setThemeMode(String v) async => (await _p).setString('theme_mode', v);
 
+  /// App language: 'auto' (follow the phone), 'fr' or 'en'.
+  Future<String> language() async => (await _p).getString('language') ?? 'auto';
+  Future<void> setLanguage(String v) async => (await _p).setString('language', v);
+
   Future<bool> trafficLayer() async => (await _p).getBool('traffic_layer') ?? true;
   Future<void> setTrafficLayer(bool v) async => (await _p).setBool('traffic_layer', v);
 }
