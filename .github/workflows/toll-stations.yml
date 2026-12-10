@@ -4,6 +4,10 @@ name: Locate toll stations (data only, no app build)
 # commits the result to the branch it runs on.
 on:
   workflow_dispatch:
+    inputs:
+      task:
+        description: "locate (all stations) or dump (OSM junctions/booths of the priority departments)"
+        default: locate
 
 permissions:
   contents: write
@@ -23,13 +27,18 @@ jobs:
             "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Locate stations
+        if: inputs.task != 'dump'
         run: python3 tool/tolls/locate_stations.py
+
+      - name: Dump priority departments
+        if: inputs.task == 'dump'
+        run: python3 tool/tolls/dump_region.py
 
       - name: Commit coordinates
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add assets/tolls
+          git add assets/tolls tool/tolls/data
           if git diff --cached --quiet; then echo "No change"; exit 0; fi
           git commit -m "Add OpenStreetMap coordinates to toll stations"
           git push origin "HEAD:${GITHUB_REF_NAME}"
