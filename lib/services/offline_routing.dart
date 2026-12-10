@@ -36,10 +36,6 @@ class EngineProfile {
     this.alternates = 0,
   });
 
-  /// This profile with the driver's per-trip avoid ticks applied.
-  /// Stub for now: the engine thread maps it onto the Valhalla costing.
-  EngineProfile withAvoid(RouteAvoid avoid) => this;
-
   /// Rapide: fastest legal route, any road.
   static const fastest = EngineProfile('Rapide', useHighways: 1.0);
 
@@ -61,18 +57,21 @@ class EngineProfile {
   ];
 
   /// The same profile with the per-trip exclusions added.
-  EngineProfile withAvoid({bool tolls = false, bool motorways = false, bool ferries = false}) =>
-      EngineProfile(
-        label,
-        useHighways: motorways ? 0.0 : useHighways,
-        useTolls: tolls ? 0.0 : useTolls,
-        useDistance: useDistance,
-        shortest: shortest,
-        excludeTolls: excludeTolls || tolls,
-        excludeHighways: excludeHighways || motorways,
-        excludeFerries: excludeFerries || ferries,
-        alternates: alternates,
-      );
+  EngineProfile withAvoid(RouteAvoid avoid) {
+    if (!avoid.any) return this;
+    final tolls = avoid.tolls, motorways = avoid.motorways, ferries = avoid.ferries;
+    return EngineProfile(
+      label,
+      useHighways: motorways ? 0.0 : useHighways,
+      useTolls: tolls ? 0.0 : useTolls,
+      useDistance: useDistance,
+      shortest: shortest,
+      excludeTolls: excludeTolls || tolls,
+      excludeHighways: excludeHighways || motorways,
+      excludeFerries: excludeFerries || ferries,
+      alternates: alternates,
+    );
+  }
 }
 
 /// Thrown when the engine cannot route these points (outside the installed

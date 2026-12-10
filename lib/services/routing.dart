@@ -187,6 +187,19 @@ class RoutingService {
 
   /// Roads to avoid for the plan being computed (set by [plan]).
   RouteAvoid _avoid = const RouteAvoid();
+
+  /// Longest route allowed for the plan being computed: twice the shortest
+  /// road distance (Alban: never double the kilometres to win a few
+  /// minutes). Null when unknown.
+  double? _maxLength;
+
+  bool _fits(RouteResult r) => _maxLength == null || r.lengthMeters <= _maxLength!;
+
+  /// [routes] within the distance cap, or all of them if none fits.
+  List<RouteResult> _withinCap(List<RouteResult> routes) {
+    final fitting = routes.where(_fits).toList();
+    return fitting.isEmpty ? routes : fitting;
+  }
   final SignalsService? _signals;
   final OfflineRouter? _offline;
   final TrafficJamsService? _jams;
@@ -217,11 +230,10 @@ class RoutingService {
   }) async {
     if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives, avoid: avoid);
     _avoid = avoid;
+    _maxLength = null;
     final offline = _offline;
     RoutePlan? noTraffic;
-    // Until EngineProfile.withAvoid is real, ticked options go to TomTom,
-    // which honours them (engine thread: drop `!avoid.any` once it is).
-    if (offline != null && !avoid.any && await offline.isAvailable()) {
+    if (offline != null && await offline.isAvailable()) {
       try {
         final own = await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives, avoid);
         // Alban wants live-traffic times only: an engine route TomTom could
@@ -255,7 +267,7 @@ class RoutingService {
       return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
     }
     if (mode == RouteMode.fast) {
-      final routes = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3);
+      final routes = _withinCap(await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3));
       final best = await _pickFastest(routes);
       return RoutePlan(best, best, _others(routes, best));
     }
@@ -275,13 +287,13 @@ class RoutingService {
           label: 'Chill', routeType: 'thrilling', extraAvoid: ['motorways']),
     ]);
     candidates.addAll(variants.whereType<RouteResult>());
-    final chill = pickChill(candidates, fastest, maxDetourMinutes);
+    final chill = pickChill(_withinCap(candidates), fastest, maxDetourMinutes);
     return RoutePlan(chill, fastest, _others(candidates, chill));
   }
 
   /// [all] without [chosen], best live time first (jams counted double).
-  static List<RouteResult> _others(List<RouteResult> all, RouteResult chosen) =>
-      distinctRoutes([chosen, ...all.where((r) => !identical(r, chosen))
+  List<RouteResult> _others(List<RouteResult> all, RouteResult chosen) =>
+      distinctRoutes([chosen, ...all.where((r) => !identical(r, chosen) && _fits(r))
             .toList()..sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)))])
           .skip(1)
           .toList();
@@ -291,8 +303,8 @@ class RoutingService {
   Future<RoutePlan> _planOwnEngine(
       OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes,
       [bool alternatives = false, RouteAvoid avoid = const RouteAvoid()]) async {
-    // TODO(engine thread): map [avoid] onto the Valhalla costing (use_tolls,
-    // use_highways, use_ferry). Until then the TomTom requests made here honour it.
+    final shortest = await _tryEngine(engine, from, to, EngineProfile.shortestDistance.withAvoid(avoid));
+    _maxLength = shortest == null ? null : shortest.lengthMeters * 2;
     switch (mode) {
       case RouteMode.normal:
         final raw = (await engine.routes(from, to, EngineProfile.normal.withAvoid(avoid))).first;
@@ -318,8 +330,9 @@ class RoutingService {
           if (results[1] != null) results[1] as RouteResult,
           ...?(results[2] as List<RouteResult>?),
         ];
-        final best = await _pickFastest(candidates);
-        return RoutePlan(best, best, _others(candidates, best));
+        final pool = _withinCap(candidates);
+        final best = await _pickFastest(pool);
+        return RoutePlan(best, best, _others(pool, best));
 
       case RouteMode.chill:
         final fastestRaw = (await engine.routes(from, to, EngineProfile.fastest.withAvoid(avoid))).first;
@@ -337,7 +350,7 @@ class RoutingService {
         final withTraffic = await Future.wait(unique.map(_withTraffic));
         final fastest = withTraffic.first;
         final limit = jamAwareSeconds(fastest) + maxDetourMinutes * 60;
-        final calmIndex = withTraffic.indexWhere((r) => jamAwareSeconds(r) <= limit, 1);
+        final calmIndex = calmestIndex(withTraffic, limit, _fits);
         if (calmIndex < 0) return RoutePlan(fastest, fastest, _others(withTraffic, fastest));
         final calm = withTraffic[calmIndex];
         final rawCalm = unique[calmIndex];
@@ -363,8 +376,8 @@ class RoutingService {
     return _better(route, await _avoidingJams(engine, from, to, route, profile));
   }
 
-  static RouteResult _better(RouteResult main, RouteResult? detour) =>
-      detour != null && jamAwareSeconds(detour) < jamAwareSeconds(main) ? detour : main;
+  RouteResult _better(RouteResult main, RouteResult? detour) =>
+      detour != null && _fits(detour) && jamAwareSeconds(detour) < jamAwareSeconds(main) ? detour : main;
 
   /// Our route again with the same [profile], with the streets that TomTom
   /// reports as jammed or closed along [main] left out, so small empty
@@ -431,7 +444,8 @@ class RoutingService {
           : r;
       return out
         ..ownEngine = true
-        ..liveTraffic = true;
+        ..liveTraffic = true
+        ..majorRoadMeters = own.majorRoadMeters;
     } catch (e) {
       own.trafficIssue = '$e';
       return own;
@@ -635,6 +649,27 @@ class RoutingService {
 /// would rather drive 10 more minutes on empty small roads than wait 10
 /// minutes in a jam.
 int jamAwareSeconds(RouteResult r) => r.travelTimeSeconds + r.trafficDelaySeconds;
+
+/// Chill choice among engine routes (index 0 = fastest, never picked): the
+/// one with the least motorway / trunk / A.. / N.. road (per started
+/// kilometre), then the quickest, among those within [limitSeconds] (jam
+/// minutes counted double) and the distance cap. -1 when none qualifies.
+int calmestIndex(List<RouteResult> routes, int limitSeconds, bool Function(RouteResult) fits) {
+  var best = -1;
+  for (var i = 1; i < routes.length; i++) {
+    final r = routes[i];
+    if (jamAwareSeconds(r) > limitSeconds || !fits(r)) continue;
+    if (best < 0) {
+      best = i;
+      continue;
+    }
+    final b = routes[best];
+    final km = ((r.majorRoadMeters ?? r.motorwayMeters) / 1000).ceil();
+    final bestKm = ((b.majorRoadMeters ?? b.motorwayMeters) / 1000).ceil();
+    if (km < bestKm || (km == bestKm && jamAwareSeconds(r) < jamAwareSeconds(b))) best = i;
+  }
+  return best;
+}
 
 /// Chill choice: the route with the least motorway (in 5% buckets, then the
 /// quickest) among those costing at most [maxDetourMinutes] more than
