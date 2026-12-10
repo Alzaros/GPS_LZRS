@@ -17,7 +17,8 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
   - **Chill**: small roads. Computes the fastest route plus variants that avoid motorways (`routeType=thrilling`, `avoid=motorways`) and keeps the one with the least motorway that costs at most N extra minutes (slider in settings, 0 to 30 min, default 10).
   - Travel times always use legal speeds. Unpaved roads are always avoided.
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Automatic rerouting (every minute in Rapide, every 3 minutes otherwise) for traffic and when leaving the route.
-- **Sound alerts**: jams, road works, closures reported on the route.
+- **Sound alerts**: jams, road works, closures reported on the route. The beep mixes with music (ducks it briefly) and keeps working with the screen locked or another app in front (background location + audio).
+- **Driving view**: map turns with the direction of travel and zooms out at speed (13 above 100 km/h) and in at low speed (16 under 40 km/h).
 - **Favourites**: a built-in "Maison" (home) shortcut plus your own; star a destination to save it, long-press a chip to delete it.
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
 - **Offline map**: download the map around a route (button on the route card), and automatic downloads on Wi-Fi around favourites (home area, and home-to-favourite boxes), refreshed every 30 days. Routing and traffic still need a connection.

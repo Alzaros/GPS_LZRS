@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -33,6 +34,8 @@ class _MapScreenState extends State<MapScreen> {
   final _dangerZones = DangerZoneService();
   final _offlineAuto = OfflineAutoService();
   StreamSubscription<bool>? _wifiSub;
+  final _beepPlayer = AudioPlayer();
+  double? _autoZoom;
   final _searchCtrl = TextEditingController();
 
   MapLibreMapController? _map;
@@ -89,6 +92,14 @@ class _MapScreenState extends State<MapScreen> {
   void initState() {
     super.initState();
     _loadSettings();
+    // Alerts mix with music and keep playing when the phone is locked.
+    _beepPlayer.setAudioContext(AudioContext(
+      iOS: AudioContextIOS(
+        category: AVAudioSessionCategory.playback,
+        options: const {AVAudioSessionOptions.mixWithOthers, AVAudioSessionOptions.duckOthers},
+      ),
+    ));
+    _beepPlayer.setReleaseMode(ReleaseMode.stop);
     _startLocation();
     // Automatic day/night switch.
     _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
@@ -104,6 +115,7 @@ class _MapScreenState extends State<MapScreen> {
     _nightTimer?.cancel();
     _debounce?.cancel();
     _wifiSub?.cancel();
+    _beepPlayer.dispose();
     _proposalTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
@@ -145,9 +157,15 @@ class _MapScreenState extends State<MapScreen> {
       return;
     }
     _positionSub = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
+      // Keeps updating in the background (locked screen, other app in front)
+      // so guidance and alerts continue; iOS shows the blue location pill.
+      locationSettings: AppleSettings(
         accuracy: LocationAccuracy.bestForNavigation,
         distanceFilter: 5,
+        activityType: ActivityType.automotiveNavigation,
+        pauseLocationUpdatesAutomatically: false,
+        allowBackgroundLocationUpdates: true,
+        showBackgroundLocationIndicator: true,
       ),
     ).listen(_onPosition);
   }
@@ -162,7 +180,10 @@ class _MapScreenState extends State<MapScreen> {
         CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13),
       );
     }
-    if (_navigating) _updateGuidance();
+    if (_navigating) {
+      _updateGuidance();
+      _updateAutoZoom();
+    }
   }
 
   // ---------------------------------------------------------------- Map
@@ -357,7 +378,9 @@ class _MapScreenState extends State<MapScreen> {
     });
     _drawRoute();
     WakelockPlus.enable(); // keep the screen on while driving
-    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingCompass);
+    // Map turns with the direction of travel (course from GPS), heading-up.
+    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
+    _autoZoom = null;
     final every = _mode == RouteMode.fast
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
@@ -555,8 +578,26 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _beep() {
-    SystemSound.play(SystemSoundType.alert);
+    _beepPlayer.stop();
+    _beepPlayer.play(AssetSource('sounds/beep.wav')).catchError((_) {
+      SystemSound.play(SystemSoundType.alert);
+    });
     HapticFeedback.heavyImpact();
+  }
+
+  /// Zooms out at speed (motorway) and in at low speed (town), like Waze.
+  void _updateAutoZoom() {
+    final kmh = _speedKmh ?? 0;
+    final zoom = kmh > 100
+        ? 13.0
+        : kmh > 70
+            ? 14.0
+            : kmh > 40
+                ? 15.0
+                : 16.0;
+    if (zoom == _autoZoom) return;
+    _autoZoom = zoom;
+    _map?.animateCamera(CameraUpdate.zoomTo(zoom), duration: const Duration(milliseconds: 800));
   }
 
   // ---------------------------------------------------------------- Favourites
@@ -805,7 +846,7 @@ class _MapScreenState extends State<MapScreen> {
                 zoom: 8,
               ),
               myLocationEnabled: true,
-              myLocationRenderMode: MyLocationRenderMode.compass,
+              myLocationRenderMode: MyLocationRenderMode.gps,
               trackCameraPosition: false,
               onMapCreated: (c) {
                 _map = c;
