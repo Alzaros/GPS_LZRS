@@ -6,6 +6,7 @@ import '../config.dart';
 import '../geo.dart';
 import 'offline_routing.dart';
 import 'signals.dart';
+import 'traffic_jams.dart';
 
 /// A guidance instruction (for the arrow + distance banner).
 class Maneuver {
@@ -122,10 +123,12 @@ class RoutingService {
   final http.Client _client;
   final SignalsService? _signals;
   final OfflineRouter? _offline;
-  RoutingService([http.Client? client, SignalsService? signals, OfflineRouter? offline])
+  final TrafficJamsService? _jams;
+  RoutingService([http.Client? client, SignalsService? signals, OfflineRouter? offline, TrafficJamsService? jams])
       : _client = client ?? http.Client(),
         _signals = signals,
-        _offline = offline;
+        _offline = offline,
+        _jams = jams;
 
   /// Plans a route.
   ///
@@ -186,14 +189,19 @@ class RoutingService {
         return RoutePlan(normal, normal);
 
       case RouteMode.fast:
-        final own = await _withTraffic((await engine.routes(from, to, EngineProfile.fastest)).first);
-        // TomTom's own live-traffic alternatives compete with ours.
-        final candidates = [own];
-        try {
-          candidates.addAll(await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2));
-        } catch (_) {
-          // Offline or no key: our route alone.
-        }
+        final ownRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
+        final results = await Future.wait([
+          _withTraffic(ownRaw),
+          _avoidingJams(engine, from, to, ownRaw),
+          // TomTom's own live-traffic alternatives compete with ours.
+          _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
+              .then<List<RouteResult>?>((r) => r, onError: (_) => null),
+        ]);
+        final candidates = [
+          results[0] as RouteResult,
+          if (results[1] != null) results[1] as RouteResult,
+          ...?(results[2] as List<RouteResult>?),
+        ];
         final best = await _pickFastest(candidates);
         return RoutePlan(best, best);
 
@@ -213,6 +221,25 @@ class RoutingService {
         final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
         final calmest = withTraffic.skip(1).where((r) => r.travelTimeSeconds <= limit).firstOrNull;
         return RoutePlan(calmest ?? fastest, fastest);
+    }
+  }
+
+  /// Rapide: our fastest route again, with the streets that TomTom reports
+  /// as jammed or closed along [main] left out, so small empty streets
+  /// around a jam get a chance. Its live travel time (TomTom) then decides.
+  /// Null when there is no jam on [main] or no live travel time.
+  Future<RouteResult?> _avoidingJams(OfflineRouter engine, LatLon from, LatLon to, RouteResult main) async {
+    final jamsService = _jams;
+    if (jamsService == null || Config.tomtomKey.isEmpty) return null;
+    try {
+      final avoid = jamExclusions(await jamsService.around(main.points), main.points);
+      if (avoid.isEmpty) return null;
+      final raw = (await engine.routes(from, to, EngineProfile.fastest, avoid: avoid)).first;
+      final r = await _withTraffic(raw);
+      // Without live traffic, its legal-speed time cannot beat the main route fairly.
+      return identical(r, raw) ? null : r;
+    } catch (_) {
+      return null;
     }
   }
 

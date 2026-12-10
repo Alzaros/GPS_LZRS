@@ -16,6 +16,7 @@ import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
 import 'services/signals.dart';
+import 'services/traffic_jams.dart';
 
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
@@ -25,7 +26,7 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  final _routing = RoutingService(null, SignalsService(), OfflineRouter());
+  final _routing = RoutingService(null, SignalsService(), OfflineRouter(), TrafficJamsService());
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();

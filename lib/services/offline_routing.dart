@@ -49,11 +49,13 @@ class OfflineRouter {
   Future<bool> isAvailable() => _engine.open();
 
   /// Main route then alternates (if asked), with legal-speed travel times.
-  Future<List<RouteResult>> routes(LatLon from, LatLon to, EngineProfile profile) async {
+  /// Streets at [avoid] points are left out (live jams, closures).
+  Future<List<RouteResult>> routes(LatLon from, LatLon to, EngineProfile profile,
+      {List<LatLon> avoid = const []}) async {
     if (!await _engine.open()) throw OfflineUnavailable('no tiles');
     final Map<String, dynamic> json;
     try {
-      json = await _engine.route(buildRouteRequest(from, to, profile));
+      json = await _engine.route(buildRouteRequest(from, to, profile, avoid: avoid));
     } on PlatformException catch (e) {
       throw OfflineUnavailable(e.message ?? e.code);
     }
@@ -75,8 +77,11 @@ class OfflineRouter {
     return results;
   }
 
-  static Map<String, dynamic> buildRouteRequest(LatLon from, LatLon to, EngineProfile p) => {
+  static Map<String, dynamic> buildRouteRequest(LatLon from, LatLon to, EngineProfile p,
+          {List<LatLon> avoid = const []}) =>
+      {
         'locations': [from.toJson(), to.toJson()],
+        if (avoid.isNotEmpty) 'exclude_locations': [for (final a in avoid) a.toJson()],
         'costing': 'auto',
         'costing_options': {
           'auto': {

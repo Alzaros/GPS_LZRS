@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gps_lzrs/geo.dart';
 import 'package:gps_lzrs/services/offline_routing.dart';
 import 'package:gps_lzrs/services/routing.dart';
+import 'package:gps_lzrs/services/traffic_jams.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:valhalla_router/valhalla_router.dart';
@@ -20,8 +21,9 @@ Map<String, dynamic> fixture(String name) =>
 class FakeEngine extends ValhallaRouter {
   final bool hasTiles;
   final Map<double, Map<String, dynamic>> tripsByHighways;
+  final Map<String, dynamic>? tripAvoidingJams;
   final List<Map<String, dynamic>> requests = [];
-  FakeEngine(this.tripsByHighways, {this.hasTiles = true});
+  FakeEngine(this.tripsByHighways, {this.hasTiles = true, this.tripAvoidingJams});
 
   @override
   Future<bool> open() async => hasTiles;
@@ -30,7 +32,7 @@ class FakeEngine extends ValhallaRouter {
   Future<Map<String, dynamic>> route(Map<String, dynamic> request) async {
     requests.add(request);
     final h = ((request['costing_options'] as Map)['auto'] as Map)['use_highways'] as double;
-    final trip = tripsByHighways[h];
+    final trip = request.containsKey('exclude_locations') ? tripAvoidingJams : tripsByHighways[h];
     if (trip == null) {
       throw PlatformException(code: 'valhalla', message: 'No suitable edges near location');
     }
@@ -42,9 +44,10 @@ class FakeEngine extends ValhallaRouter {
       throw PlatformException(code: 'valhalla');
 }
 
-/// Minimal Valhalla trip along a straight line at latitude 46.
-Map<String, dynamic> trip({required double seconds, required double km}) {
-  const points = [LatLon(46.0, 0.0), LatLon(46.0, 0.05), LatLon(46.0, 0.1)];
+/// Minimal Valhalla trip from (46, 0) to (46, 0.1), straight or through
+/// [via].
+Map<String, dynamic> trip({required double seconds, required double km, LatLon via = const LatLon(46.0, 0.05)}) {
+  final points = [const LatLon(46.0, 0.0), via, const LatLon(46.0, 0.1)];
   return {
     'summary': {'time': seconds, 'length': km, 'has_toll': false},
     'legs': [
@@ -209,6 +212,94 @@ void main() {
       await expectLater(
           service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 0), throwsA(isA<RoutingException>()));
       expect(engine.requests, isEmpty);
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+  });
+
+  group('jams', () {
+    const route = [LatLon(46.0, 0.0), LatLon(46.0, 0.05), LatLon(46.0, 0.1)];
+
+    test('parses TomTom incidents and keeps real jams and closures', () {
+      Map<String, dynamic> incident(int cat, int mag, int delay) => {
+            'geometry': {
+              'type': 'LineString',
+              'coordinates': [
+                [0.04, 46.0],
+                [0.045, 46.0],
+              ],
+            },
+            'properties': {'iconCategory': cat, 'magnitudeOfDelay': mag, 'delay': delay},
+          };
+      final jams = TrafficJamsService.parse({
+        'incidents': [incident(6, 3, 600), incident(6, 1, 20), incident(8, 4, 0)],
+      });
+      expect(jams.length, 2);
+      expect(jams.last.closed, isTrue);
+    });
+
+    test('exclusion points sit on the route, away from its ends', () {
+      final jam = Jam([for (var i = 0; i <= 20; i++) LatLon(46.0, 0.03 + i * 0.002)], 600);
+      final offRoute = Jam(const [LatLon(46.01, 0.05), LatLon(46.01, 0.06)], 900);
+      final atStart = Jam(const [LatLon(46.0, 0.0), LatLon(46.0, 0.001)], 900);
+      final points = jamExclusions([offRoute, jam, atStart], route);
+      expect(points, isNotEmpty);
+      expect(points.length, inInclusiveRange(10, 21)); // about one every 150 m over 3 km
+      for (final p in points) {
+        expect(p.lat, 46.0);
+        expect(p.lon, inInclusiveRange(0.03, 0.07));
+      }
+    });
+
+    test('Rapide takes the small streets around a jam when TomTom says they are faster', () async {
+      final engine = FakeEngine(
+        {1.0: trip(seconds: 600, km: 7.7)},
+        tripAvoidingJams: trip(seconds: 700, km: 8, via: const LatLon(46.003, 0.05)),
+      );
+      String tomtomRoute(int seconds, double lat) => jsonEncode({
+            'routes': [
+              {
+                'summary': {'lengthInMeters': 7900, 'travelTimeInSeconds': seconds, 'trafficDelayInSeconds': 0},
+                'legs': [
+                  {
+                    'points': [
+                      {'latitude': 46.0, 'longitude': 0.0},
+                      {'latitude': lat, 'longitude': 0.05},
+                      {'latitude': 46.0, 'longitude': 0.1},
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+      final client = MockClient((req) async {
+        if (req.url.path.contains('incidentDetails')) {
+          return http.Response(
+              jsonEncode({
+                'incidents': [
+                  {
+                    'geometry': {
+                      'type': 'LineString',
+                      'coordinates': [for (var i = 0; i <= 10; i++) [0.03 + i * 0.004, 46.0]],
+                    },
+                    'properties': {'iconCategory': 6, 'magnitudeOfDelay': 3, 'delay': 600},
+                  },
+                ],
+              }),
+              200);
+        }
+        if (req.method == 'POST') {
+          // Reconstruction: the main road is jammed (+10 min), the detour is empty.
+          final viaLat = ((jsonDecode(req.body) as Map)['supportingPoints'] as List)[1]['latitude'] as num;
+          return viaLat > 46.001 ? http.Response(tomtomRoute(720, 46.003), 200) : http.Response(tomtomRoute(1200, 46.0), 200);
+        }
+        return http.Response(tomtomRoute(1150, 46.0), 200); // TomTom's own alternatives
+      });
+      final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
+      final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
+          mode: RouteMode.fast, maxDetourMinutes: 10);
+      expect(plan.chosen.travelTimeSeconds, 720);
+      expect(plan.chosen.ownEngine, isTrue);
+      final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));
+      expect((avoided['exclude_locations'] as List), isNotEmpty);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
   });
 
