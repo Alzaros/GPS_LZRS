@@ -13,7 +13,15 @@ jobs:
     runs-on: macos-15-intel  # arm64 macOS runners are often capacity-limited
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch by SHA, so clone the pushed branch directly.
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git log -1 --format='%H %s'
 
       - uses: subosito/flutter-action@v2
         with:
