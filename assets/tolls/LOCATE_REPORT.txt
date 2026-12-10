@@ -1,6 +1,8 @@
 asf_class1.json a7-a8-a9-a46-a54-a709: 52/52 located
+  to check (far from previous station, weak name match): Valence sud, Montélimar sud, Roquemaure
 asf_class1.json a9-a61-a62-a66-a75-a709: 40/43 located
   missing: Péage de Montpellier St-Jean, Pé(age  d sus tPer fthrus), F(ront iè rsest Es pavgrtn)ole
+  to check (far from previous station, weak name match): Le Palays, Sesquières
 asf_class1.json a68-a61-a62: 14/14 located
 asf_class1.json a61-a62-a20-a64-a65: 67/67 located
 asf_class1.json a64-nord: 5/5 located
@@ -10,7 +12,9 @@ asf_class1.json a20: 17/17 located
 asf_class1.json a89-bordeaux-brive: 16/16 located
 asf_class1.json a10-a83-a837-a87: 63/65 located
   missing: Bd d’Estienne d’Orves, Hanipet
+  to check (far from previous station, weak name match): La Roche-sur-Yon ouest, La Roche-sur-Yon est, Cholet sud, Haute-Perche, Montaigu, Aigrefeuille, St-Jean-d’Angély
 asf_class1.json a11-a28-a81-a85: 42/42 located
+  to check (far from previous station, weak name match): Connerré, Auvours, Beaufort-en-Vallée
 asf_class1.json a72-a89: 20/21 located
   missing: Pont du Château
 asf_class1.json a89-clermont-brive: 10/10 located
