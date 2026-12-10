@@ -26,6 +26,14 @@ jobs:
             "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git log -1 --format='%H %s'
 
+      # Plugins such as connectivity_plus use iOS 26 SDK APIs: use the newest
+      # Xcode installed on the image, not the image default.
+      - name: Select newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          xcodebuild -version
+
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
