@@ -1,0 +1,35 @@
+name: Locate toll stations (data only, no app build)
+
+# Manual only. Adds OpenStreetMap coordinates to assets/tolls/*.json and
+# commits the result to the branch it runs on.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  locate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch by SHA, so clone the branch directly.
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Locate stations
+        run: python3 tool/tolls/locate_stations.py
+
+      - name: Commit coordinates
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/tolls
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
+          git commit -m "Add OpenStreetMap coordinates to toll stations"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
