@@ -52,6 +52,10 @@ jobs:
       - name: Fetch Valhalla engine
         run: tool/fetch_valhalla_engine.sh
 
+      # Xcode hangs downloading MapLibre's binary package on this runner.
+      - name: Vendor MapLibre binary
+        run: tool/vendor_maplibre_ios.sh
+
       # Resolve Swift packages on their own step with a time limit, so a hang
       # shows up quickly with the downloaded state listed.
       - name: Resolve Swift packages
