@@ -10,7 +10,9 @@ class Config {
 
   /// OpenFreeMap base styles (OpenStreetMap data, free, no key).
   static const styleDay = 'https://tiles.openfreemap.org/styles/liberty';
-  static const styleNight = 'https://tiles.openfreemap.org/styles/dark';
+  /// Night: "fiord" (dark blue-grey, readable streets) rather than "dark",
+  /// which was far too black on the iPhone.
+  static const styleNight = 'https://tiles.openfreemap.org/styles/fiord';
 
   /// TomTom real-time traffic flow tiles (Orbis, raster).
   static String trafficTiles(bool dark) =>

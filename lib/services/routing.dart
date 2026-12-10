@@ -98,7 +98,20 @@ class RoutingException implements Exception {
 class RoutePlan {
   final RouteResult chosen;
   final RouteResult fastest;
-  const RoutePlan(this.chosen, this.fastest);
+
+  /// Other distinct routes the driver can pick instead (Waze-style choice),
+  /// best first. Only filled when asked (before departure).
+  final List<RouteResult> alternatives;
+  const RoutePlan(this.chosen, this.fastest, [this.alternatives = const []]);
+
+  /// [chosen] then up to two different alternatives.
+  List<RouteResult> get options =>
+      distinctRoutes([chosen, ...alternatives]).take(3).toList();
+
+  /// The same plan with [r] (one of [options]) as the chosen route.
+  RoutePlan choose(RouteResult r) => identical(r, chosen)
+      ? this
+      : RoutePlan(r, fastest, [chosen, ...alternatives.where((a) => !identical(a, r))]);
 
   int get extraSeconds => chosen.travelTimeSeconds - fastest.travelTimeSeconds;
 }
@@ -152,11 +165,12 @@ class RoutingService {
     LatLon to, {
     required RouteMode mode,
     required int maxDetourMinutes,
+    bool alternatives = false,
   }) async {
     final offline = _offline;
     if (offline != null && await offline.isAvailable()) {
       try {
-        return await _planOwnEngine(offline, from, to, mode, maxDetourMinutes);
+        return await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives);
       } on OfflineUnavailable {
         // Outside the installed region: TomTom below.
       } catch (e, st) {
@@ -165,16 +179,21 @@ class RoutingService {
       }
     }
     if (mode == RouteMode.normal) {
-      final normal = await _route(from, to, label: 'Normal', routeType: 'eco');
-      return RoutePlan(normal, normal);
+      final routes = await _routes(from, to,
+          label: 'Normal', routeType: 'eco', alternatives: alternatives ? 2 : 0);
+      return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
     }
     if (mode == RouteMode.fast) {
-      final best = await _pickFastest(
-          await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3));
-      return RoutePlan(best, best);
+      final routes = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3);
+      final best = await _pickFastest(routes);
+      return RoutePlan(best, best, _others(routes, best));
+    }
+    if (maxDetourMinutes <= 0) {
+      final routes = await _routes(from, to,
+          label: 'Rapide', routeType: 'fastest', alternatives: alternatives ? 2 : 0);
+      return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
     }
     final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest');
-    if (maxDetourMinutes <= 0) return RoutePlan(fastest, fastest);
 
     final candidates = <RouteResult>[fastest];
     final variants = await Future.wait([
@@ -185,18 +204,32 @@ class RoutingService {
           label: 'Chill', routeType: 'thrilling', extraAvoid: ['motorways']),
     ]);
     candidates.addAll(variants.whereType<RouteResult>());
-    return RoutePlan(pickChill(candidates, fastest, maxDetourMinutes), fastest);
+    final chill = pickChill(candidates, fastest, maxDetourMinutes);
+    return RoutePlan(chill, fastest, _others(candidates, chill));
   }
+
+  /// [all] without [chosen], best live time first (jams counted double).
+  static List<RouteResult> _others(List<RouteResult> all, RouteResult chosen) =>
+      distinctRoutes([chosen, ...all.where((r) => !identical(r, chosen))
+            .toList()..sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)))])
+          .skip(1)
+          .toList();
 
   /// Same modes as [plan], with roads chosen by the on-device engine.
   /// Throws [OfflineUnavailable] when the engine cannot route these points.
   Future<RoutePlan> _planOwnEngine(
-      OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes) async {
+      OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes,
+      [bool alternatives = false]) async {
     switch (mode) {
       case RouteMode.normal:
         final raw = (await engine.routes(from, to, EngineProfile.normal)).first;
         final normal = await _bypassJams(engine, from, to, raw, EngineProfile.normal);
-        return RoutePlan(normal, normal);
+        if (!alternatives) return RoutePlan(normal, normal);
+        // Before departure only: TomTom's live-traffic alternatives as other
+        // choices (one request, no reconstruction, so the quota is safe).
+        final others = await _routes(from, to, label: 'Normal', routeType: 'eco', alternatives: 2)
+            .then<List<RouteResult>>((r) => r, onError: (_) => const <RouteResult>[]);
+        return RoutePlan(normal, normal, _others(others, normal));
 
       case RouteMode.fast:
         final ownRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
@@ -213,13 +246,16 @@ class RoutingService {
           ...?(results[2] as List<RouteResult>?),
         ];
         final best = await _pickFastest(candidates);
-        return RoutePlan(best, best);
+        return RoutePlan(best, best, _others(candidates, best));
 
       case RouteMode.chill:
         final fastestRaw = (await engine.routes(from, to, EngineProfile.fastest)).first;
         if (maxDetourMinutes <= 0) {
           final fastest = await _bypassJams(engine, from, to, fastestRaw, EngineProfile.fastest);
-          return RoutePlan(fastest, fastest);
+          if (!alternatives) return RoutePlan(fastest, fastest);
+          final others = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
+              .then<List<RouteResult>>((r) => r, onError: (_) => const <RouteResult>[]);
+          return RoutePlan(fastest, fastest, _others(others, fastest));
         }
         final profiles = EngineProfile.chill;
         final variants = await Future.wait([for (final p in profiles) _tryEngine(engine, from, to, p)]);
@@ -229,11 +265,12 @@ class RoutingService {
         final fastest = withTraffic.first;
         final limit = jamAwareSeconds(fastest) + maxDetourMinutes * 60;
         final calmIndex = withTraffic.indexWhere((r) => jamAwareSeconds(r) <= limit, 1);
-        if (calmIndex < 0) return RoutePlan(fastest, fastest);
+        if (calmIndex < 0) return RoutePlan(fastest, fastest, _others(withTraffic, fastest));
         final calm = withTraffic[calmIndex];
         final rawCalm = unique[calmIndex];
         final profile = profiles[variants.indexWhere((v) => identical(v, rawCalm))];
-        return RoutePlan(await _bypassJamsOn(engine, from, to, calm, profile), fastest);
+        final chosen = await _bypassJamsOn(engine, from, to, calm, profile);
+        return RoutePlan(chosen, fastest, _others(withTraffic, chosen));
     }
   }
 

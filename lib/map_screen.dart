@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show Point;
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/services.dart';
@@ -85,6 +86,9 @@ class _MapScreenState extends State<MapScreen> {
   // Route
   Place? _destination;
   RoutePlan? _plan;
+  int _routeRequest = 0;
+  bool _searching = false;
+  String? _searchMessage;
   bool _loading = false;
   String? _error;
 
@@ -277,6 +281,13 @@ class _MapScreenState extends State<MapScreen> {
     await _drawRoute();
   }
 
+  Map<String, dynamic> _linesGeoJson(List<RouteResult> routes) => {
+    'type': 'FeatureCollection',
+    'features': [
+      for (final r in routes) ...(_lineGeoJson(r)['features'] as List),
+    ],
+  };
+
   Map<String, dynamic> _lineGeoJson(RouteResult? r) => {
     'type': 'FeatureCollection',
     'features': [
@@ -298,12 +309,11 @@ class _MapScreenState extends State<MapScreen> {
     final map = _map;
     if (map == null || !_styleReady) return;
     final plan = _plan;
-    final showAlt =
-        plan != null && !_navigating && !identical(plan.chosen, plan.fastest);
-    await map.setGeoJsonSource(
-      'route-alt',
-      _lineGeoJson(showAlt ? plan.fastest : null),
-    );
+    // Before departure, the other choices are drawn in grey under the route.
+    final others = plan == null || _navigating
+        ? const <RouteResult>[]
+        : plan.options.where((r) => !identical(r, plan.chosen)).toList();
+    await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
   }
 
@@ -333,14 +343,45 @@ class _MapScreenState extends State<MapScreen> {
 
   void _onSearchChanged(String q) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 350), () async {
-      try {
-        final res = await _geocoding.search(q, near: _position);
-        if (mounted && _searchCtrl.text == q) setState(() => _results = res);
-      } catch (_) {
-        // offline or Photon down: keep the previous results
+    if (q.trim().length < 3) {
+      setState(() {
+        _results = [];
+        _searchMessage = null;
+      });
+      return;
+    }
+    _debounce = Timer(const Duration(milliseconds: 450), () => _runSearch(q));
+  }
+
+  /// "Rechercher" on the keyboard: search now, without waiting.
+  void _onSearchSubmitted(String q) {
+    _debounce?.cancel();
+    if (q.trim().length < 3) {
+      setState(() => _searchMessage = tr('Tape au moins 3 lettres.', 'Type at least 3 letters.'));
+      return;
+    }
+    _runSearch(q);
+  }
+
+  Future<void> _runSearch(String q) async {
+    setState(() => _searching = true);
+    try {
+      final res = await _geocoding.search(q, near: _position);
+      if (!mounted || _searchCtrl.text != q) return;
+      setState(() {
+        _results = res;
+        _searchMessage = res.isEmpty ? tr('Aucun résultat pour « $q ».', 'No results for "$q".') : null;
+      });
+    } catch (_) {
+      if (mounted && _searchCtrl.text == q) {
+        setState(() => _searchMessage = tr(
+              'Recherche impossible (pas de connexion ?).',
+              'Search failed (no connection?).',
+            ));
       }
-    });
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
   }
 
   Future<void> _selectDestination(Place place) async {
@@ -369,19 +410,22 @@ class _MapScreenState extends State<MapScreen> {
       _loading = true;
       _error = null;
     });
+    final request = ++_routeRequest;
     try {
       final plan = await _routing.plan(
         from,
         to.position,
         mode: _mode,
         maxDetourMinutes: _detourMinutes,
+        alternatives: !_navigating,
       );
-      if (!mounted) return;
+      // Destination cleared or changed meanwhile: drop this result.
+      if (!mounted || request != _routeRequest || _destination != to) return;
       await _applyPlan(plan, fit: fit);
     } catch (e) {
-      if (mounted) setState(() => _error = e.toString());
+      if (mounted && request == _routeRequest) setState(() => _error = e.toString());
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && request == _routeRequest) setState(() => _loading = false);
     }
   }
 
@@ -408,12 +452,28 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _clearRoute() {
+    _routeRequest++; // a calculation still running is ignored
+    FocusScope.of(context).unfocus();
     setState(() {
       _destination = null;
       _plan = null;
+      _loading = false;
+      _error = null;
+      _results = [];
+      _searchMessage = null;
+      _tollPlan = null;
+      _tollSaverOn = false;
+      _tollDismissed = false;
       _searchCtrl.clear();
     });
     _drawRoute();
+  }
+
+  /// Picks another of the proposed routes (before departure).
+  void _chooseRoute(RouteResult r) {
+    final plan = _plan;
+    if (plan == null || identical(plan.chosen, r)) return;
+    _applyPlan(plan.choose(r));
   }
 
   // ---------------------------------------------------------------- Navigation
@@ -995,7 +1055,10 @@ class _MapScreenState extends State<MapScreen> {
       final styles = [Config.styleDay, Config.styleNight];
       for (var i = 0; i < styles.length; i++) {
         final step = i == 0 ? tr('jour', 'day') : tr('nuit', 'night');
-        await downloadOfflineRegion(
+        // On iOS the download future may never complete after 100 %, so the
+        // step also ends on the Success event or when progress reaches 100.
+        final done = Completer<void>();
+        unawaited(downloadOfflineRegion(
           OfflineRegionDefinition(
             bounds: bounds,
             mapStyleUrl: styles[i],
@@ -1004,30 +1067,39 @@ class _MapScreenState extends State<MapScreen> {
           ),
           metadata: {'name': '${_destination?.name ?? tr('Trajet', 'Trip')} ($step)'},
           onEvent: (e) {
-            if (!mounted) return;
-            if (e is InProgress) {
-              setState(
-                () => _offlineStatus =
-                    '${tr('Carte hors ligne', 'Offline map')} ($step) : ${e.progress.round()} %',
-              );
+            if (e is Success) {
+              if (!done.isCompleted) done.complete();
+            } else if (e is Error) {
+              if (!done.isCompleted) done.completeError(e.cause);
+            } else if (e is InProgress) {
+              if (mounted) {
+                _showOfflineStatus('${tr('Carte hors ligne', 'Offline map')} ($step) : ${e.progress.round()} %');
+              }
+              if (e.progress >= 100 && !done.isCompleted) done.complete();
             }
           },
-        );
+        ).then((_) {
+          if (!done.isCompleted) done.complete();
+        }, onError: (Object e) {
+          if (!done.isCompleted) done.completeError(e);
+        }));
+        await done.future.timeout(const Duration(minutes: 10));
       }
-      if (mounted) {
-        setState(
-          () => _offlineStatus = _offlineDone,
-        );
-      }
+      if (mounted) _showOfflineStatus(_offlineDone);
     } catch (e) {
-      if (mounted) {
-        setState(() => _offlineStatus = '${tr('Téléchargement impossible', 'Download failed')} : $e');
-      }
+      if (mounted) _showOfflineStatus('${tr('Téléchargement impossible', 'Download failed')} : $e');
     }
-    Timer(const Duration(seconds: 5), () {
-      if (mounted && _offlineStatus == _offlineDone) {
-        setState(() => _offlineStatus = null);
-      }
+  }
+
+  Timer? _offlineTimer;
+
+  /// Shows a download status line that hides itself after a few seconds
+  /// without news (a stuck "100 %" never stays on screen).
+  void _showOfflineStatus(String text) {
+    setState(() => _offlineStatus = text);
+    _offlineTimer?.cancel();
+    _offlineTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _offlineStatus = null);
     });
   }
 
@@ -1172,6 +1244,9 @@ class _MapScreenState extends State<MapScreen> {
                     : LatLng(_position!.lat, _position!.lon),
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
+              // Compass below the search bar / guidance banner, not under it.
+              compassViewPosition: CompassViewPosition.topRight,
+              compassViewMargins: const Point(16, 150),
               myLocationEnabled: true,
               myLocationRenderMode: MyLocationRenderMode.gps,
               myLocationTrackingMode: _navigating && _following
@@ -1269,6 +1344,7 @@ class _MapScreenState extends State<MapScreen> {
     return Padding(
       padding: const EdgeInsets.all(12),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Material(
@@ -1283,6 +1359,8 @@ class _MapScreenState extends State<MapScreen> {
                     controller: _searchCtrl,
                     focusNode: _searchFocus,
                     onChanged: _onSearchChanged,
+                    onSubmitted: _onSearchSubmitted,
+                    textInputAction: TextInputAction.search,
                     decoration: InputDecoration(
                       hintText: tr('Où va-t-on ?', 'Where to?'),
                       border: InputBorder.none,
@@ -1293,7 +1371,16 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                   ),
                 ),
-                if (_destination != null)
+                if (_searching)
+                  const Padding(
+                    padding: EdgeInsets.all(8),
+                    child: SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+                if (_destination != null || _searchCtrl.text.isNotEmpty)
                   IconButton(
                     icon: const Icon(Icons.close),
                     onPressed: _clearRoute,
@@ -1305,10 +1392,22 @@ class _MapScreenState extends State<MapScreen> {
               ],
             ),
           ),
-          if (_results.isNotEmpty)
+          if (_searchMessage != null && _results.isEmpty)
             Card(
               margin: const EdgeInsets.only(top: 8),
-              child: Column(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text(_searchMessage!),
+              ),
+            )
+          else if (_results.isNotEmpty)
+            Card(
+              margin: const EdgeInsets.only(top: 8),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.5),
+                child: ListView(
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
                 children: [
                   for (final r in _results)
                     ListTile(
@@ -1321,6 +1420,7 @@ class _MapScreenState extends State<MapScreen> {
                       },
                     ),
                 ],
+              ),
               ),
             )
           else if (_destination == null &&
@@ -1415,24 +1515,28 @@ class _MapScreenState extends State<MapScreen> {
 
   Widget _buildNavigationTop() {
     final g = _guidance;
-    return Padding(
+    // Compact banner at the top, like Waze: it must never grow with the screen.
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Padding(
       padding: const EdgeInsets.all(12),
       child: Material(
         color: const Color(0xFF1E88E5),
         borderRadius: BorderRadius.circular(16),
         elevation: 6,
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Row(
             children: [
               Icon(
                 maneuverIcon(g?.next?.maneuver),
                 color: Colors.white,
-                size: 56,
+                size: 44,
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
@@ -1445,7 +1549,7 @@ class _MapScreenState extends State<MapScreen> {
                             ),
                       style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 30,
+                        fontSize: 26,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
@@ -1456,7 +1560,7 @@ class _MapScreenState extends State<MapScreen> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 16,
+                          fontSize: 15,
                         ),
                       ),
                   ],
@@ -1465,6 +1569,7 @@ class _MapScreenState extends State<MapScreen> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -1538,9 +1643,10 @@ class _MapScreenState extends State<MapScreen> {
           Material(
             shape: const CircleBorder(),
             elevation: 6,
+            // Explicit colours: this context is above the map's day/night theme.
             color: over
                 ? const Color(0xFFE53935)
-                : Theme.of(context).colorScheme.surface,
+                : (_night ? const Color(0xFF263238) : Colors.white),
             child: SizedBox(
               width: 68,
               height: 68,
@@ -1552,14 +1658,14 @@ class _MapScreenState extends State<MapScreen> {
                     style: TextStyle(
                       fontSize: 24,
                       fontWeight: FontWeight.bold,
-                      color: over ? Colors.white : null,
+                      color: over || _night ? Colors.white : Colors.black,
                     ),
                   ),
                   Text(
                     'km/h',
                     style: TextStyle(
                       fontSize: 11,
-                      color: over ? Colors.white : null,
+                      color: over || _night ? Colors.white70 : Colors.black54,
                     ),
                   ),
                 ],
@@ -1730,14 +1836,21 @@ class _MapScreenState extends State<MapScreen> {
                 tooltip: tr('Garder la carte hors ligne', 'Keep map offline'),
                 onPressed: () => _downloadOffline(r),
               ),
+              IconButton(
+                icon: const Icon(Icons.close),
+                tooltip: tr('Annuler le trajet', 'Cancel trip'),
+                onPressed: _clearRoute,
+              ),
             ],
           ),
           const SizedBox(height: 4),
-          Text(
-            '${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
-            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
+          if (plan.options.length > 1)
+            _buildRouteChoices(plan)
+          else
+            Text(
+              '${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
+              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+            ),
           const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,
@@ -1828,6 +1941,68 @@ class _MapScreenState extends State<MapScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  /// Up to 3 routes side by side (Waze-style): tap one to take it.
+  Widget _buildRouteChoices(RoutePlan plan) {
+    final options = plan.options;
+    final best = options
+        .map((o) => o.travelTimeSeconds)
+        .reduce((a, b) => a < b ? a : b);
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        for (var i = 0; i < options.length; i++) ...[
+          if (i > 0) const SizedBox(width: 8),
+          Expanded(
+            child: Builder(builder: (_) {
+              final o = options[i];
+              final selected = identical(o, plan.chosen);
+              final extra = o.travelTimeSeconds - best;
+              final motorway = (o.motorwayShare * 100).round();
+              return InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => _chooseRoute(o),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    color: selected ? const Color(0xFF33CCFF).withValues(alpha: 0.18) : null,
+                    border: Border.all(
+                      color: selected ? const Color(0xFF33CCFF) : scheme.outlineVariant,
+                      width: selected ? 2 : 1,
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        formatDuration(o.travelTimeSeconds),
+                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                      ),
+                      Text(formatDistance(o.lengthMeters), style: const TextStyle(fontSize: 13)),
+                      Text(
+                        extra < 60
+                            ? tr('le + rapide', 'fastest')
+                            : '+${formatDuration(extra)}',
+                        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                      ),
+                      if (motorway >= 5)
+                        Text(
+                          '$motorway % ${tr('autoroute', 'motorway')}',
+                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+          ),
+        ],
+      ],
     );
   }
 
