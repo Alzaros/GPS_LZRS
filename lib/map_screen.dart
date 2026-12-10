@@ -17,6 +17,7 @@ import 'services/routing.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
 import 'services/signals.dart';
+import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
 
 class MapScreen extends StatefulWidget {
@@ -33,6 +34,14 @@ class _MapScreenState extends State<MapScreen> {
   final _settings = SettingsStore();
   final _dangerZones = DangerZoneService();
   final _offlineAuto = OfflineAutoService();
+  final _tollSaver = TollSaverService();
+
+  // Péage malin: suggested automatically on toll routes, the user accepts or
+  // ignores it for this trip.
+  bool _tollSaverOn = false; // accepted
+  bool _tollDismissed = false;
+  TollPlan? _tollPlan;
+  final Set<int> _tollAlerted = {};
   StreamSubscription<bool>? _wifiSub;
   final _beepPlayer = AudioPlayer();
   double? _autoZoom;
@@ -308,6 +317,10 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _selectDestination(Place place) async {
     FocusScope.of(context).unfocus();
     setState(() {
+      _tollSaverOn = false;
+      _tollDismissed = false;
+      _tollPlan = null;
+      _tollAlerted.clear();
       _destination = place;
       _results = [];
       _searchCtrl.text = place.name;
@@ -350,6 +363,9 @@ class _MapScreenState extends State<MapScreen> {
       _zoneAlerted.clear();
       _zones = const [];
     });
+    // Recompute the toll split when the route changes before departure; while
+    // driving, keep the original suggestion (exiting makes the app reroute).
+    if (!_navigating) _computeTollPlan();
     // Danger zones are computed in the background (camera list may download once).
     _dangerZones.zonesFor(plan.chosen).then((z) {
       if (mounted && identical(_plan, plan)) setState(() => _zones = z);
@@ -538,6 +554,7 @@ class _MapScreenState extends State<MapScreen> {
     }
     _checkAlerts(g, route);
     _checkDangerZones(g);
+    _checkTollStops();
   }
 
   /// Sound alert when approaching a reported slowdown on the route.
@@ -681,6 +698,80 @@ class _MapScreenState extends State<MapScreen> {
         ),
         duration: Duration(seconds: 6),
       ),
+    );
+  }
+
+  // ---------------------------------------------------------------- Péage malin
+
+  /// Computes the toll split for the current route (before departure).
+  Future<void> _computeTollPlan() async {
+    final route = _plan?.chosen;
+    setState(() {
+      _tollPlan = null;
+      _tollAlerted.clear();
+    });
+    if (route == null || !route.hasToll) return;
+    final plan = await _tollSaver.planFor(route);
+    if (!mounted || !identical(_plan?.chosen, route)) return;
+    setState(() => _tollPlan = plan);
+  }
+
+  /// Announces each suggested exit when it is about 1.5 km away.
+  void _checkTollStops() {
+    final plan = _tollPlan, pos = _position;
+    if (!_tollSaverOn || plan == null || pos == null) return;
+    for (final s in plan.stops) {
+      if (_tollAlerted.contains(s.index)) continue;
+      if (distanceMeters(pos, s.position) < 1500) {
+        _tollAlerted.add(s.index);
+        _beep();
+        setState(() => _alertText = 'Péage malin : sors à ${s.name}, paie et reprends un ticket');
+        Timer(const Duration(seconds: 20), () {
+          if (mounted) setState(() => _alertText = null);
+        });
+      }
+    }
+  }
+
+  String _euros(double v) => '${v.toStringAsFixed(2).replaceAll('.', ',')} €';
+
+  /// Suggestion card: "Économiser 3,40 € (+12 min)" with accept / ignore.
+  Widget? _buildTollSaver() {
+    final plan = _tollPlan;
+    if (plan == null || (_tollDismissed && !_tollSaverOn)) return null;
+    final names = plan.stops.map((s) => s.name).join(', ');
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFF9100).withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const Icon(Icons.savings_outlined),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _tollSaverOn
+                  ? 'Péage malin activé : ${_euros(plan.saving)} économisés'
+                  : 'Économiser ${_euros(plan.saving)} (+${formatDuration(plan.extraSeconds)})',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 4),
+        Text('${_euros(plan.splitPrice)} au lieu de ${_euros(plan.fullPrice)}. '
+            'Sors, paie et reprends un ticket à : $names.'),
+        Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+          if (_tollSaverOn)
+            TextButton(onPressed: () => setState(() => _tollSaverOn = false), child: const Text('Annuler'))
+          else ...[
+            TextButton(onPressed: () => setState(() => _tollDismissed = true), child: const Text('Non merci')),
+            FilledButton.tonal(onPressed: () => setState(() => _tollSaverOn = true), child: const Text('Activer')),
+          ],
+        ]),
+      ]),
     );
   }
 
@@ -1410,6 +1501,7 @@ class _MapScreenState extends State<MapScreen> {
                 ),
             ],
           ),
+          ?_buildTollSaver(),
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
