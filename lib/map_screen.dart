@@ -51,6 +51,9 @@ class _MapScreenState extends State<MapScreen> {
   final _beepPlayer = AudioPlayer();
   double? _autoZoom;
   final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  final _recentStore = RecentStore();
+  List<Place> _recent = [];
 
   MapLibreMapController? _map;
   bool _styleReady = false;
@@ -87,6 +90,9 @@ class _MapScreenState extends State<MapScreen> {
 
   // Navigation
   bool _navigating = false;
+  // False once the driver pans the map while navigating: the camera stops
+  // following the car until "Recentrer" is tapped.
+  bool _following = true;
   GuidanceState? _guidance;
   Timer? _rerouteTimer;
   int _offRouteCount = 0;
@@ -121,7 +127,7 @@ class _MapScreenState extends State<MapScreen> {
     _startLocation();
     // Automatic day/night switch.
     _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      final n = Config.isNight(DateTime.now());
+      final n = Config.isNight(DateTime.now(), _position);
       if (n != _autoNight) setState(() => _autoNight = n);
     });
   }
@@ -137,6 +143,7 @@ class _MapScreenState extends State<MapScreen> {
     _proposalTimer?.cancel();
     _alertTimer?.cancel();
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -147,6 +154,7 @@ class _MapScreenState extends State<MapScreen> {
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final reports = await _reportStore.load();
+    final recent = await _recentStore.load();
     if (!mounted) return;
     setState(() {
       _mode = mode;
@@ -155,6 +163,10 @@ class _MapScreenState extends State<MapScreen> {
       _themeMode = themeMode;
       _favorites = favs;
       _reportCount = reports.length;
+      _recent = recent;
+    });
+    _searchFocus.addListener(() {
+      if (mounted) setState(() {});
     });
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
@@ -409,6 +421,7 @@ class _MapScreenState extends State<MapScreen> {
   void _startNavigation() {
     setState(() {
       _navigating = true;
+      _following = true;
       _offRouteCount = 0;
       _navStart = DateTime.now();
       _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
@@ -645,6 +658,7 @@ class _MapScreenState extends State<MapScreen> {
 
   /// Zooms out at speed (motorway) and in at low speed (town), like Waze.
   void _updateAutoZoom() {
+    if (!_following) return; // the driver is looking around the map
     final kmh = _speedKmh ?? 0;
     final zoom = kmh > 100
         ? 13.0
@@ -744,6 +758,28 @@ class _MapScreenState extends State<MapScreen> {
         child: const Icon(Icons.report_problem_outlined),
       ),
     );
+  }
+
+  /// Shown once the driver has moved the map while navigating: follows the
+  /// car again, heading-up, with the speed-based zoom.
+  Widget _buildRecenterButton() {
+    return Positioned(
+      right: 16,
+      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + 72,
+      child: FloatingActionButton.extended(
+        heroTag: 'recenter',
+        onPressed: _recenter,
+        icon: const Icon(Icons.navigation),
+        label: Text(tr('Recentrer', 'Re-centre')),
+      ),
+    );
+  }
+
+  void _recenter() {
+    setState(() => _following = true);
+    _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
+    _autoZoom = null;
+    _updateAutoZoom();
   }
 
   // ---------------------------------------------------------------- Favourites
@@ -1132,15 +1168,18 @@ class _MapScreenState extends State<MapScreen> {
               // point, and keep following the car when navigating.
               initialCameraPosition: CameraPosition(
                 target: _position == null
-                    ? const LatLng(46.32, -0.46)
+                    ? LatLng(Config.defaultPosition.lat, Config.defaultPosition.lon)
                     : LatLng(_position!.lat, _position!.lon),
                 zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
               ),
               myLocationEnabled: true,
               myLocationRenderMode: MyLocationRenderMode.gps,
-              myLocationTrackingMode: _navigating
+              myLocationTrackingMode: _navigating && _following
                   ? MyLocationTrackingMode.trackingGps
                   : MyLocationTrackingMode.none,
+              onCameraTrackingDismissed: () {
+                if (_navigating && _following) setState(() => _following = false);
+              },
               trackCameraPosition: false,
               onMapCreated: (c) {
                 _map = c;
@@ -1190,6 +1229,7 @@ class _MapScreenState extends State<MapScreen> {
               ),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
             if (_navigating || (_speedKmh ?? 0) > 5) _buildReportButton(),
+            if (_navigating && !_following) _buildRecenterButton(),
             if (_offlineStatus != null)
               Positioned(
                 left: 24,
@@ -1241,6 +1281,7 @@ class _MapScreenState extends State<MapScreen> {
                 Expanded(
                   child: TextField(
                     controller: _searchCtrl,
+                    focusNode: _searchFocus,
                     onChanged: _onSearchChanged,
                     decoration: InputDecoration(
                       hintText: tr('Où va-t-on ?', 'Where to?'),
@@ -1274,11 +1315,19 @@ class _MapScreenState extends State<MapScreen> {
                       leading: const Icon(Icons.place_outlined),
                       title: Text(r.name),
                       subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
-                      onTap: () => _selectDestination(r),
+                      onTap: () {
+                        _addRecent(r);
+                        _selectDestination(r);
+                      },
                     ),
                 ],
               ),
             )
+          else if (_destination == null &&
+              _searchFocus.hasFocus &&
+              _searchCtrl.text.trim().length < 3 &&
+              _recent.isNotEmpty)
+            _buildRecent()
           else if (_destination == null)
             Padding(
               padding: const EdgeInsets.only(top: 8),
@@ -1313,6 +1362,55 @@ class _MapScreenState extends State<MapScreen> {
         ],
       ),
     );
+  }
+
+  /// Last searched destinations, shown while the search field is focused.
+  Widget _buildRecent() {
+    return Card(
+      margin: const EdgeInsets.only(top: 8),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.5,
+        ),
+        child: ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Text(
+                tr('Destinations récentes', 'Recent destinations'),
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+            ),
+            for (final r in _recent)
+              ListTile(
+                dense: true,
+                leading: const Icon(Icons.history),
+                title: Text(r.name),
+                subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
+                onTap: () {
+                  _addRecent(r);
+                  _selectDestination(r);
+                },
+                trailing: IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  tooltip: tr('Retirer', 'Remove'),
+                  onPressed: () async {
+                    final list = await _recentStore.remove(r);
+                    if (mounted) setState(() => _recent = list);
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addRecent(Place p) async {
+    final list = await _recentStore.add(p);
+    if (mounted) setState(() => _recent = list);
   }
 
   Widget _buildNavigationTop() {

@@ -1,3 +1,6 @@
+import 'geo.dart';
+import 'sun.dart';
+
 /// Global app settings.
 ///
 /// The TomTom key is never written in the code: it is injected at build
@@ -14,8 +17,13 @@ class Config {
       'https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile/{z}/{x}/{y}'
       '?apiVersion=2&key=$tomtomKey&style=${dark ? 'dark' : 'light'}&tileSize=256';
 
-  /// Automatic night mode between 7 pm and 7 am.
-  static bool isNight(DateTime now) => now.hour >= 19 || now.hour < 7;
+  /// Automatic night mode: dark between sunset and sunrise at [at] (the GPS
+  /// position, or western France until the first fix).
+  static bool isNight(DateTime now, [LatLon? at]) =>
+      SunTimes.isNight(now, at ?? defaultPosition);
+
+  /// Map centre before the first GPS fix (Niort).
+  static const defaultPosition = LatLon(46.32, -0.46);
 
   /// Default max accepted detour for small-roads mode (minutes).
   static const defaultDetourMinutes = 10;

@@ -4,7 +4,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 ## Features (prototype)
 
-- **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark from 7 pm to 7 am), Light or Dark.
+- **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark between sunset and sunrise at the current position, computed on the phone), Light or Dark.
 - **Live traffic**: TomTom traffic flow overlay, toggle in settings.
 - **Own routing engine (Nouvelle-Aquitaine)**: [Valhalla](https://github.com/valhalla/valhalla) runs on the iPhone on an OpenStreetMap road graph bundled in the app, so the road choice follows our own preferences and works without a connection. When online, TomTom adds live traffic (travel time, jams, speed limits, guidance) along exactly those roads (route reconstruction). Outside the region, or if the engine fails, TomTom routing is used as before. The route card shows "moteur LZRS" when our engine chose the roads.
   - Rapide: our fastest route, plus a variant that leaves out the streets TomTom reports as jammed or closed on it (TomTom Traffic Incidents, used per request and never stored), compete with TomTom's live-traffic alternatives; live travel time decides, then the traffic-light tie-break. This finds the empty side streets around a jam.
@@ -23,7 +23,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
 - **Offline map**: download the map around a route (button on the route card), and automatic downloads on Wi-Fi around favourites (home area, and home-to-favourite boxes), refreshed every 30 days. Routing and traffic still need a connection.
 - **While driving**: if traffic reveals a route at least 1 min faster, it is offered (accept / ignore); the mode can be changed from the bottom bar. On arrival, the real trip time is shown against the forecast.
-- **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point.
+- **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point. The last 10 destinations picked from the search are listed when the search field is focused (newest first, no duplicates, × to remove one).
 
 - **Danger zones**: legal speed-camera zones from the official fixed camera list (Ministère de l'Intérieur, data.gouv.fr, refreshed weekly, cached offline): 4 km on motorways, 300 m in town, 2 km elsewhere, with the camera at a random place inside. One beep on entry and a banner while inside. Exact camera positions are never shown.
 
