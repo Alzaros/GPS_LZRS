@@ -12,8 +12,8 @@ Future<void> main() async {
     // Web preview: MapLibre GL JS ships with the page (web/maplibre), so the
     // map does not depend on a CDN and its worker stays same-origin.
     MapLibreMap.webLibrarySource = const MapLibreJsSource.urls(
-      scriptUrl: 'maplibre/maplibre-gl.mjs',
-      styleUrl: 'maplibre/maplibre-gl.css',
+      scriptUrl: './maplibre/maplibre-gl.mjs',
+      styleUrl: './maplibre/maplibre-gl.css',
     );
   }
   L10n.apply(await SettingsStore().language());

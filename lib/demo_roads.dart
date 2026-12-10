@@ -129,12 +129,48 @@ class DemoRoads {
     }
   }
 
+  /// Nodes of the largest connected street network (ignoring one-ways), so
+  /// a trip never starts on an isolated bit of street.
+  late final List<bool> _main = () {
+    final n = _nodes.length;
+    final und = List.generate(n, (_) => <int>[]);
+    for (var u = 0; u < n; u++) {
+      for (final (v, _, _) in _edges[u]) {
+        und[u].add(v);
+        und[v].add(u);
+      }
+    }
+    final comp = List<int>.filled(n, -1);
+    var best = -1, bestSize = 0;
+    for (var s = 0; s < n; s++) {
+      if (comp[s] >= 0) continue;
+      var size = 0;
+      final stack = [s];
+      comp[s] = s;
+      while (stack.isNotEmpty) {
+        final u = stack.removeLast();
+        size++;
+        for (final v in und[u]) {
+          if (comp[v] < 0) {
+            comp[v] = s;
+            stack.add(v);
+          }
+        }
+      }
+      if (size > bestSize) {
+        bestSize = size;
+        best = s;
+      }
+    }
+    return [for (final c in comp) c == best];
+  }();
+
   int _nearest(LatLon p) {
     var best = 0;
     var bestD = double.infinity;
     final k = math.cos(p.lat * math.pi / 180);
     for (var i = 0; i < _nodes.length; i++) {
-      if (_edges[i].isEmpty) continue;
+      if (!_main[i] || _edges[i].isEmpty) continue;
       final dy = _nodes[i].lat - p.lat, dx = (_nodes[i].lon - p.lon) * k;
       final d = dx * dx + dy * dy;
       if (d < bestD) {

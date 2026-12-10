@@ -655,7 +655,7 @@ class _MapScreenState extends State<MapScreen> {
       _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
     });
     _drawRoute();
-    WakelockPlus.enable(); // keep the screen on while driving
+    WakelockPlus.enable().catchError((_) {}); // refused on some browsers // keep the screen on while driving
     // Map turns with the direction of travel (course from GPS), heading-up.
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
     _autoZoom = null;
@@ -669,7 +669,7 @@ class _MapScreenState extends State<MapScreen> {
 
   void _stopNavigation() {
     _rerouteTimer?.cancel();
-    WakelockPlus.disable();
+    WakelockPlus.disable().catchError((_) {});
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
     setState(() {
       _navigating = false;

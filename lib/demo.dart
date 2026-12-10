@@ -82,6 +82,11 @@ class Demo {
     final streets = DemoRoads.loaded;
     if (streets != null && streets.contains(from) && streets.contains(to)) {
       final routes = streets.routes(from, to, mode, avoid);
+      // Rapide and Normal show the quickest first (live time, jam included);
+      // Chill keeps its calm-first order.
+      if (mode != RouteMode.chill) {
+        routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+      }
       if (routes.isNotEmpty) {
         final fastest = routes.reduce((a, b) => a.travelTimeSeconds <= b.travelTimeSeconds ? a : b);
         return RoutePlan(routes.first, fastest, alternatives ? routes.skip(1).toList() : const []);
