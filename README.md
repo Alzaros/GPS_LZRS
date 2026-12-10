@@ -22,9 +22,10 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 - **Danger zones**: legal speed-camera zones from the official fixed camera list (Ministère de l'Intérieur, data.gouv.fr, refreshed weekly, cached offline): 4 km on motorways, 300 m in town, 2 km elsewhere, with the camera at a random place inside. One beep on entry and a banner while inside. Exact camera positions are never shown.
 
+- **Péage malin** (automatic suggestion on toll routes, "Économiser 3,40 € (+12 min)", accept or ignore per trip): finds up to 3 places to leave the motorway, pay and take a new ticket when it saves at least 2 EUR, from the official class-1 tariffs in `assets/tolls` (ASF, APRR, AREA), and announces each exit 1.5 km before. The extra time is estimated at about 4 min per stop. Example: Saintes to Lormont 8.50 EUR instead of 11.90 via Pons, Mirambeau and St-Aubin-de-Blaye.
+
 ## Planned
 
-- Toll saver option: suggest up to 3 exit/re-entry points when it saves at least 2 EUR. Class-1 price data for ASF, APRR and AREA is ready in [`assets/tolls/`](assets/tolls/README.md); Cofiroute, Escota and Sanef still to add.
 - Self-hosted routing (GraphHopper or Valhalla) with a custom profile.
 - CarPlay (requires a paid Apple developer account and an Apple entitlement).
 
