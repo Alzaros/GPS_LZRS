@@ -9,7 +9,9 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Small-roads mode**: computes the fastest route plus variants that avoid motorways (TomTom `routeType=thrilling`, `avoid=motorways`), then keeps the one with the least motorway that costs at most N extra minutes (slider, 0 to 30 min, default 10). Travel times always use legal speeds. Unpaved roads are always avoided.
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Automatic rerouting every 3 minutes for traffic and when leaving the route.
 - **Sound alerts**: jams, road works, closures reported on the route.
-- **Favourites**: star a destination; long-press a favourite chip to delete it.
+- **Favourites**: a built-in "Maison" (home) shortcut plus your own; star a destination to save it, long-press a chip to delete it.
+- **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
+- **Offline map**: download the map around a route (day and night styles, zoom 5 to 14) for areas without mobile data. Routing and traffic still need a connection.
 - **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point.
 
 ## Planned

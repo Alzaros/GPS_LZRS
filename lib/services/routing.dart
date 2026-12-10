@@ -21,6 +21,14 @@ class TrafficSection {
   const TrafficSection(this.startMeters, this.delaySeconds, this.kind);
 }
 
+/// Legal speed limit on a stretch of the route.
+class SpeedLimitSection {
+  final double startMeters;
+  final double endMeters;
+  final int kmh;
+  const SpeedLimitSection(this.startMeters, this.endMeters, this.kmh);
+}
+
 class RouteResult {
   final String label;
   final List<LatLon> points;
@@ -32,6 +40,7 @@ class RouteResult {
   final bool hasToll;
   final List<Maneuver> maneuvers;
   final List<TrafficSection> traffic;
+  final List<SpeedLimitSection> speedLimits;
 
   RouteResult({
     required this.label,
@@ -43,9 +52,18 @@ class RouteResult {
     required this.hasToll,
     required this.maneuvers,
     required this.traffic,
+    this.speedLimits = const [],
   }) : cumulated = cumulativeDistances(points);
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
+
+  /// Legal speed limit (km/h) at [alongMeters] from the start, if known.
+  int? speedLimitAt(double alongMeters) {
+    for (final s in speedLimits) {
+      if (alongMeters >= s.startMeters && alongMeters <= s.endMeters) return s.kmh;
+    }
+    return null;
+  }
 }
 
 class RoutingException implements Exception {
@@ -128,7 +146,7 @@ class RoutingService {
       'routeType': [routeType],
       'travelMode': ['car'],
       'avoid': avoid,
-      'sectionType': ['motorway', 'traffic', 'toll'],
+      'sectionType': ['motorway', 'traffic', 'toll', 'speedLimit'],
     };
 
     // 1) Classic Routing API: also returns guidance instructions.
@@ -173,6 +191,7 @@ class RoutingService {
     var motorway = 0.0;
     var hasToll = false;
     final traffic = <TrafficSection>[];
+    final speedLimits = <SpeedLimitSection>[];
     for (final s in (route['sections'] as List? ?? const [])) {
       final m = s as Map<String, dynamic>;
       final type = (m['sectionType'] as String? ?? '').toUpperCase();
@@ -190,6 +209,10 @@ class RoutingService {
             (m['delayInSeconds'] as num?)?.toInt() ?? 0,
             (m['simpleCategory'] as String? ?? 'JAM').toUpperCase(),
           ));
+        case 'SPEED_LIMIT':
+        case 'SPEEDLIMIT':
+          final kmh = (m['maxSpeedLimitInKmh'] as num?)?.toInt();
+          if (kmh != null) speedLimits.add(SpeedLimitSection(at(start), at(end), kmh));
       }
     }
 
@@ -214,6 +237,7 @@ class RoutingService {
       hasToll: hasToll,
       maneuvers: maneuvers,
       traffic: traffic,
+      speedLimits: speedLimits,
     );
   }
 }

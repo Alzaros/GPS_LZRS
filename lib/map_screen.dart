@@ -33,6 +33,8 @@ class _MapScreenState extends State<MapScreen> {
   Timer? _nightTimer;
 
   LatLon? _position;
+  double? _speedKmh;
+  String? _offlineStatus;
   StreamSubscription<Position>? _positionSub;
 
   // Settings
@@ -113,6 +115,8 @@ class _MapScreenState extends State<MapScreen> {
   void _onPosition(Position p) {
     final first = _position == null;
     _position = LatLon(p.latitude, p.longitude);
+    final speed = p.speed >= 0 ? p.speed * 3.6 : null;
+    if (speed != _speedKmh) setState(() => _speedKmh = speed);
     if (first && !_navigating) {
       _map?.moveCamera(CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13));
     }
@@ -328,8 +332,19 @@ class _MapScreenState extends State<MapScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Ajouter aux favoris'),
-        content: TextField(controller: ctrl, autofocus: true,
-            decoration: const InputDecoration(hintText: 'Maison, Boulot…')),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: ctrl, autofocus: true,
+              decoration: const InputDecoration(hintText: 'Maison, Boulot…')),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: ActionChip(
+              avatar: const Icon(Icons.home, size: 18),
+              label: const Text(_homeName),
+              onPressed: () => Navigator.pop(ctx, _homeName),
+            ),
+          ),
+        ]),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Annuler')),
           FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('Enregistrer')),
@@ -337,13 +352,82 @@ class _MapScreenState extends State<MapScreen> {
       ),
     );
     if (name == null || name.isEmpty) return;
-    setState(() => _favorites = [..._favorites, Place(name, place.subtitle, place.position)]);
+    // Only one "Maison": a new one replaces the old one.
+    final others = name.toLowerCase() == _homeName.toLowerCase()
+        ? _favorites.where((f) => f.name.toLowerCase() != _homeName.toLowerCase())
+        : _favorites;
+    setState(() => _favorites = [...others, Place(name, place.subtitle, place.position)]);
     await _favoritesStore.save(_favorites);
   }
 
   Future<void> _removeFavorite(Place fav) async {
     setState(() => _favorites = _favorites.where((f) => f != fav).toList());
     await _favoritesStore.save(_favorites);
+  }
+
+  static const _homeName = 'Maison';
+
+  Place? get _home {
+    for (final f in _favorites) {
+      if (f.name.toLowerCase() == _homeName.toLowerCase()) return f;
+    }
+    return null;
+  }
+
+  void _onHomeTap() {
+    final home = _home;
+    if (home != null) {
+      _selectDestination(home);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+      content: Text('Cherche ton adresse (ou appui long sur la carte), puis touche ☆ et choisis « Maison ».'),
+      duration: Duration(seconds: 6),
+    ));
+  }
+
+  // ---------------------------------------------------------------- Offline map
+
+  /// Downloads the map around the route (day and night styles) for areas
+  /// without mobile data. Routing and traffic still need a connection.
+  Future<void> _downloadOffline(RouteResult r) async {
+    var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0;
+    for (final p in r.points) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+    const pad = 0.05; // about 5 km
+    final bounds = LatLngBounds(
+      southwest: LatLng(minLat - pad, minLon - pad),
+      northeast: LatLng(maxLat + pad, maxLon + pad),
+    );
+    try {
+      await setOfflineTileCountLimit(100000);
+      final styles = [Config.styleDay, Config.styleNight];
+      for (var i = 0; i < styles.length; i++) {
+        final step = i == 0 ? 'jour' : 'nuit';
+        await downloadOfflineRegion(
+          OfflineRegionDefinition(bounds: bounds, mapStyleUrl: styles[i], minZoom: 5, maxZoom: 14),
+          metadata: {'name': '${_destination?.name ?? 'Trajet'} ($step)'},
+          onEvent: (e) {
+            if (!mounted) return;
+            if (e is InProgress) {
+              setState(() => _offlineStatus = 'Carte hors ligne ($step) : ${e.progress.round()} %');
+            }
+          },
+        );
+      }
+      if (mounted) setState(() => _offlineStatus = 'Carte du trajet enregistrée hors ligne');
+    } catch (e) {
+      if (mounted) setState(() => _offlineStatus = 'Téléchargement impossible : $e');
+    }
+    Timer(const Duration(seconds: 5), () {
+      if (mounted && (_offlineStatus?.startsWith('Carte du') ?? false)) {
+        setState(() => _offlineStatus = null);
+      }
+    });
   }
 
   // ---------------------------------------------------------------- Settings
@@ -428,6 +512,17 @@ class _MapScreenState extends State<MapScreen> {
           ),
           SafeArea(child: _navigating ? _buildNavigationTop() : _buildSearchTop()),
           if (_alertText != null) _buildAlert(),
+          if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
+          if (_offlineStatus != null)
+            Positioned(
+              left: 24, right: 24,
+              top: MediaQuery.of(context).padding.top + (_navigating ? 200 : 80),
+              child: Material(
+                borderRadius: BorderRadius.circular(12),
+                elevation: 4,
+                child: Padding(padding: const EdgeInsets.all(12), child: Text(_offlineStatus!)),
+              ),
+            ),
           Align(alignment: Alignment.bottomCenter, child: SafeArea(child: _buildBottom())),
         ]),
       ),
@@ -471,11 +566,19 @@ class _MapScreenState extends State<MapScreen> {
                 ),
             ]),
           )
-        else if (_destination == null && _favorites.isNotEmpty)
+        else if (_destination == null)
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Wrap(spacing: 8, children: [
-              for (final f in _favorites)
+              GestureDetector(
+                onLongPress: _home == null ? null : () => _removeFavorite(_home!),
+                child: ActionChip(
+                  avatar: Icon(_home == null ? Icons.add_home_outlined : Icons.home, size: 18),
+                  label: const Text(_homeName),
+                  onPressed: _onHomeTap,
+                ),
+              ),
+              for (final f in _favorites.where((f) => f != _home))
                 GestureDetector(
                   onLongPress: () => _removeFavorite(f),
                   child: ActionChip(
@@ -538,6 +641,47 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
+  /// Current speed and legal limit (bottom-left, like Waze).
+  Widget _buildSpeed() {
+    final g = _guidance;
+    final limit = (_navigating && g != null) ? _plan?.chosen.speedLimitAt(g.alongMeters) : null;
+    final speed = (_speedKmh ?? 0).round();
+    final over = limit != null && speed > limit;
+    return Positioned(
+      left: 16,
+      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+        Material(
+          shape: const CircleBorder(),
+          elevation: 6,
+          color: over ? const Color(0xFFE53935) : Theme.of(context).colorScheme.surface,
+          child: SizedBox(
+            width: 68, height: 68,
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Text('$speed', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold,
+                  color: over ? Colors.white : null)),
+              Text('km/h', style: TextStyle(fontSize: 11, color: over ? Colors.white : null)),
+            ]),
+          ),
+        ),
+        if (limit != null) ...[
+          const SizedBox(width: 8),
+          Container(
+            width: 52, height: 52,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              shape: BoxShape.circle,
+              border: Border.all(color: const Color(0xFFD32F2F), width: 6),
+            ),
+            child: Text('$limit', style: const TextStyle(
+                color: Colors.black, fontSize: 18, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ]),
+    );
+  }
+
   Widget _buildBottom() {
     if (_error != null) {
       return _sheet(Row(children: [
@@ -589,6 +733,8 @@ class _MapScreenState extends State<MapScreen> {
         if (dest != null && !_favorites.any((f) => f.position.toString() == dest.position.toString()))
           IconButton(icon: const Icon(Icons.star_border), tooltip: 'Ajouter aux favoris',
               onPressed: () => _addFavorite(dest)),
+        IconButton(icon: const Icon(Icons.download_for_offline_outlined),
+            tooltip: 'Garder la carte hors ligne', onPressed: () => _downloadOffline(r)),
       ]),
       const SizedBox(height: 4),
       Text('${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
