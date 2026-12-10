@@ -272,6 +272,46 @@ void main() {
       expect(plan.chosen.travelTimeSeconds, 500);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
 
+    test('Rapide never lets a no-traffic engine time beat live TomTom times', () async {
+      final engine = FakeEngine({1.0: trip(seconds: 600, km: 18)}); // rocade, empty-road time
+      final client = MockClient((req) async {
+        if (req.method == 'POST') return http.Response('forbidden', 403); // reconstruction refused
+        return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200); // live: 35 min
+      });
+      final service = RoutingService(client, null, OfflineRouter(engine));
+      final plan = await service.plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 10);
+      expect(plan.chosen.travelTimeSeconds, 2100);
+      expect(plan.chosen.liveTraffic, isTrue);
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+
+    test('online, an engine route without live traffic gives way to TomTom', () async {
+      final engine = FakeEngine({0.5: trip(seconds: 600, km: 18)});
+      final client = MockClient((req) async {
+        if (req.method == 'POST') return http.Response('error', 500); // reconstruction fails
+        return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200);
+      });
+      final service = RoutingService(client, null, OfflineRouter(engine));
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      expect(plan.chosen.ownEngine, isFalse);
+      expect(plan.chosen.travelTimeSeconds, 2100);
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+
+    test('reconstruction falls back to the Orbis API', () async {
+      final engine = FakeEngine({0.5: trip(seconds: 600, km: 7.9)});
+      final paths = <String>[];
+      final client = MockClient((req) async {
+        paths.add(req.url.path);
+        if (req.url.path.startsWith('/routing/1/')) return http.Response('forbidden', 403);
+        return http.Response(tomtomRoute(900, 46.0, delay: 120), 200);
+      });
+      final service = RoutingService(client, null, OfflineRouter(engine));
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      expect(plan.chosen.travelTimeSeconds, 900);
+      expect(plan.chosen.liveTraffic, isTrue);
+      expect(plan.chosen.ownEngine, isTrue);
+      expect(paths.any((p) => p.contains('/maps/orbis/')), isTrue);
+    }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
+
     test('no tiles in this build: TomTom only', () async {
       final engine = FakeEngine({1.0: trip(seconds: 1, km: 1)}, hasTiles: false);
       final service = RoutingService(
