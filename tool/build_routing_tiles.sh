@@ -39,6 +39,18 @@ if [ "$#" -gt 1 ]; then
   set -- "$work/input.osm.pbf"
 fi
 
+# Routing-only tweak: 30 km/h streets count as 40 (tool/zone30_as_40.py).
+if [ "${ZONE30_AS_40:-1}" = "1" ]; then
+  if [ "$#" -gt 1 ]; then echo "expected one input after merge" >&2; exit 1; fi
+  filter=(w/maxspeed=30 w/maxspeed:forward=30 w/maxspeed:backward=30
+          w/zone:maxspeed=FR:30,FR:zone30 w/maxspeed:type=FR:30,FR:zone30)
+  osmium tags-filter --overwrite -R -o "$work/z30.osm.pbf" "$1" "${filter[@]}"
+  osmium tags-filter --overwrite -R -i -o "$work/rest.osm.pbf" "$1" "${filter[@]}"
+  python -I "$(dirname "$0")/zone30_as_40.py" "$work/z30.osm.pbf" "$work/z40.osm.pbf"
+  osmium merge --overwrite -o "$work/tuned.osm.pbf" "$work/rest.osm.pbf" "$work/z40.osm.pbf"
+  set -- "$work/tuned.osm.pbf"
+fi
+
 python -m valhalla valhalla_build_tiles -c "$work/valhalla.json" "$@"
 
 # Plain tar of the tile hierarchy (0/, 1/, 2/): Valhalla indexes it on open.
