@@ -12,6 +12,9 @@ import 'navigation.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/routing.dart';
+import 'services/danger_zones.dart';
+import 'services/offline_auto.dart';
+import 'services/signals.dart';
 
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
@@ -21,10 +24,13 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  final _routing = RoutingService();
+  final _routing = RoutingService(null, SignalsService());
   final _geocoding = GeocodingService();
   final _favoritesStore = FavoritesStore();
   final _settings = SettingsStore();
+  final _dangerZones = DangerZoneService();
+  final _offlineAuto = OfflineAutoService();
+  StreamSubscription<bool>? _wifiSub;
   final _searchCtrl = TextEditingController();
 
   MapLibreMapController? _map;
@@ -33,10 +39,10 @@ class _MapScreenState extends State<MapScreen> {
   String _themeMode = 'auto'; // auto | light | dark
 
   bool get _night => switch (_themeMode) {
-        'light' => false,
-        'dark' => true,
-        _ => _autoNight,
-      };
+    'light' => false,
+    'dark' => true,
+    _ => _autoNight,
+  };
   Timer? _nightTimer;
 
   LatLon? _position;
@@ -67,7 +73,15 @@ class _MapScreenState extends State<MapScreen> {
   int _offRouteCount = 0;
   bool _rerouting = false;
   final Set<int> _alerted = {};
+  List<DangerZone> _zones = const [];
+  final Set<int> _zoneAlerted = {};
+  bool _inZone = false;
   String? _alertText;
+  RoutePlan?
+  _proposal; // faster route found while driving, waiting for the user
+  Timer? _proposalTimer;
+  DateTime? _navStart;
+  int _plannedSeconds = 0;
 
   @override
   void initState() {
@@ -87,6 +101,8 @@ class _MapScreenState extends State<MapScreen> {
     _rerouteTimer?.cancel();
     _nightTimer?.cancel();
     _debounce?.cancel();
+    _wifiSub?.cancel();
+    _proposalTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -105,19 +121,32 @@ class _MapScreenState extends State<MapScreen> {
       _themeMode = themeMode;
       _favorites = favs;
     });
+    _runOfflineAuto();
+    _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
+      if (wifi) _runOfflineAuto();
+    });
   }
 
   // ---------------------------------------------------------------- Position
 
   Future<void> _startLocation() async {
     var perm = await Geolocator.checkPermission();
-    if (perm == LocationPermission.denied) perm = await Geolocator.requestPermission();
-    if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) {
-      setState(() => _error = 'Autorise la localisation dans Réglages pour utiliser le GPS.');
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.deniedForever) {
+      setState(
+        () => _error =
+            'Autorise la localisation dans Réglages pour utiliser le GPS.',
+      );
       return;
     }
     _positionSub = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(accuracy: LocationAccuracy.bestForNavigation, distanceFilter: 5),
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.bestForNavigation,
+        distanceFilter: 5,
+      ),
     ).listen(_onPosition);
   }
 
@@ -127,7 +156,9 @@ class _MapScreenState extends State<MapScreen> {
     final speed = p.speed >= 0 ? p.speed * 3.6 : null;
     if (speed != _speedKmh) setState(() => _speedKmh = speed);
     if (first && !_navigating) {
-      _map?.moveCamera(CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13));
+      _map?.moveCamera(
+        CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13),
+      );
     }
     if (_navigating) _updateGuidance();
   }
@@ -140,44 +171,82 @@ class _MapScreenState extends State<MapScreen> {
     _styleReady = true;
     await map.addSource(
       'traffic',
-      RasterSourceProperties(tiles: [Config.trafficTiles(_night)], tileSize: 256,
-          attribution: '© TomTom'),
+      RasterSourceProperties(
+        tiles: [Config.trafficTiles(_night)],
+        tileSize: 256,
+        attribution: '© TomTom',
+      ),
     );
-    await map.addRasterLayer('traffic', 'traffic-layer', const RasterLayerProperties(rasterOpacity: 0.85));
+    await map.addRasterLayer(
+      'traffic',
+      'traffic-layer',
+      const RasterLayerProperties(rasterOpacity: 0.85),
+    );
     await map.setLayerVisibility('traffic-layer', _trafficLayer);
 
     await map.addGeoJsonSource('route-alt', _lineGeoJson(null));
-    await map.addLineLayer('route-alt', 'route-alt-layer', const LineLayerProperties(
-      lineColor: '#9AA0A6', lineWidth: 5, lineOpacity: 0.8, lineCap: 'round', lineJoin: 'round'));
+    await map.addLineLayer(
+      'route-alt',
+      'route-alt-layer',
+      const LineLayerProperties(
+        lineColor: '#9AA0A6',
+        lineWidth: 5,
+        lineOpacity: 0.8,
+        lineCap: 'round',
+        lineJoin: 'round',
+      ),
+    );
     await map.addGeoJsonSource('route', _lineGeoJson(null));
-    await map.addLineLayer('route', 'route-casing', const LineLayerProperties(
-      lineColor: '#0B57D0', lineWidth: 10, lineCap: 'round', lineJoin: 'round'));
-    await map.addLineLayer('route', 'route-layer', const LineLayerProperties(
-      lineColor: '#33CCFF', lineWidth: 6, lineCap: 'round', lineJoin: 'round'));
+    await map.addLineLayer(
+      'route',
+      'route-casing',
+      const LineLayerProperties(
+        lineColor: '#0B57D0',
+        lineWidth: 10,
+        lineCap: 'round',
+        lineJoin: 'round',
+      ),
+    );
+    await map.addLineLayer(
+      'route',
+      'route-layer',
+      const LineLayerProperties(
+        lineColor: '#33CCFF',
+        lineWidth: 6,
+        lineCap: 'round',
+        lineJoin: 'round',
+      ),
+    );
     await _drawRoute();
   }
 
   Map<String, dynamic> _lineGeoJson(RouteResult? r) => {
-        'type': 'FeatureCollection',
-        'features': [
-          if (r != null)
-            {
-              'type': 'Feature',
-              'properties': <String, dynamic>{},
-              'geometry': {
-                'type': 'LineString',
-                'coordinates': [for (final p in r.points) [p.lon, p.lat]],
-              },
-            },
-        ],
-      };
+    'type': 'FeatureCollection',
+    'features': [
+      if (r != null)
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {
+            'type': 'LineString',
+            'coordinates': [
+              for (final p in r.points) [p.lon, p.lat],
+            ],
+          },
+        },
+    ],
+  };
 
   Future<void> _drawRoute() async {
     final map = _map;
     if (map == null || !_styleReady) return;
     final plan = _plan;
-    final showAlt = plan != null && !_navigating && !identical(plan.chosen, plan.fastest);
-    await map.setGeoJsonSource('route-alt', _lineGeoJson(showAlt ? plan.fastest : null));
+    final showAlt =
+        plan != null && !_navigating && !identical(plan.chosen, plan.fastest);
+    await map.setGeoJsonSource(
+      'route-alt',
+      _lineGeoJson(showAlt ? plan.fastest : null),
+    );
     await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
   }
 
@@ -189,10 +258,18 @@ class _MapScreenState extends State<MapScreen> {
       if (p.lon < minLon) minLon = p.lon;
       if (p.lon > maxLon) maxLon = p.lon;
     }
-    await _map?.animateCamera(CameraUpdate.newLatLngBounds(
-      LatLngBounds(southwest: LatLng(minLat, minLon), northeast: LatLng(maxLat, maxLon)),
-      left: 40, right: 40, top: 160, bottom: 300,
-    ));
+    await _map?.animateCamera(
+      CameraUpdate.newLatLngBounds(
+        LatLngBounds(
+          southwest: LatLng(minLat, minLon),
+          northeast: LatLng(maxLat, maxLon),
+        ),
+        left: 40,
+        right: 40,
+        top: 160,
+        bottom: 300,
+      ),
+    );
   }
 
   // ---------------------------------------------------------------- Search
@@ -228,20 +305,34 @@ class _MapScreenState extends State<MapScreen> {
       _error = null;
     });
     try {
-      final plan = await _routing.plan(from, to.position,
-          mode: _mode, maxDetourMinutes: _detourMinutes);
+      final plan = await _routing.plan(
+        from,
+        to.position,
+        mode: _mode,
+        maxDetourMinutes: _detourMinutes,
+      );
       if (!mounted) return;
-      setState(() {
-        _plan = plan;
-        _alerted.clear();
-      });
-      await _drawRoute();
-      if (fit) await _fitRoute(plan.chosen);
+      await _applyPlan(plan, fit: fit);
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _applyPlan(RoutePlan plan, {bool fit = false}) async {
+    setState(() {
+      _plan = plan;
+      _alerted.clear();
+      _zoneAlerted.clear();
+      _zones = const [];
+    });
+    // Danger zones are computed in the background (camera list may download once).
+    _dangerZones.zonesFor(plan.chosen).then((z) {
+      if (mounted && identical(_plan, plan)) setState(() => _zones = z);
+    });
+    await _drawRoute();
+    if (fit) await _fitRoute(plan.chosen);
   }
 
   void _clearRoute() {
@@ -259,11 +350,15 @@ class _MapScreenState extends State<MapScreen> {
     setState(() {
       _navigating = true;
       _offRouteCount = 0;
+      _navStart = DateTime.now();
+      _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
     });
     _drawRoute();
     WakelockPlus.enable(); // keep the screen on while driving
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingCompass);
-    final every = _mode == RouteMode.fast ? const Duration(minutes: 1) : Config.rerouteEvery;
+    final every = _mode == RouteMode.fast
+        ? const Duration(minutes: 1)
+        : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
     _updateGuidance();
   }
@@ -276,20 +371,126 @@ class _MapScreenState extends State<MapScreen> {
       _navigating = false;
       _guidance = null;
       _alertText = null;
+      _inZone = false;
+      _proposal = null;
     });
     _drawRoute();
   }
 
-  /// Automatic recalculation: traffic changes or leaving the route.
-  Future<void> _reroute() async {
+  /// Arrival summary: real trip time against the forecast at departure.
+  void _showArrival() {
+    final start = _navStart;
+    if (start == null || !mounted) return;
+    final real = DateTime.now().difference(start).inSeconds;
+    final diff = real - _plannedSeconds;
+    final diffText = diff.abs() < 60
+        ? "pile à l'heure"
+        : diff > 0
+        ? '${formatDuration(diff)} de plus que prévu'
+        : '${formatDuration(-diff)} de moins que prévu';
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.flag),
+        title: const Text('Arrivé !'),
+        content: Text(
+          'Durée réelle : ${formatDuration(real)}\n'
+          'Prévue au départ : ${formatDuration(_plannedSeconds)}\n'
+          '($diffText)',
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Remaining time on the current route, from the share of distance left.
+  int _remainingSeconds() {
+    final r = _plan?.chosen;
+    final g = _guidance;
+    if (r == null || g == null || r.lengthMeters == 0) {
+      return r?.travelTimeSeconds ?? 0;
+    }
+    return (r.travelTimeSeconds * g.remainingMeters / r.lengthMeters).round();
+  }
+
+  void _acceptProposal() {
+    final p = _proposal;
+    _proposalTimer?.cancel();
+    setState(() => _proposal = null);
+    if (p != null) _applyPlan(p);
+  }
+
+  void _dismissProposal() {
+    _proposalTimer?.cancel();
+    setState(() => _proposal = null);
+  }
+
+  /// Recalculation while driving.
+  ///
+  /// Off route (or mode changed): the new route is applied right away.
+  /// Periodic traffic check: if a clearly different route saves at least
+  /// 1 min, it is offered (accept / ignore); otherwise the current route is
+  /// refreshed silently with the latest traffic.
+  Future<void> _reroute({bool force = false}) async {
     if (_rerouting || !_navigating) return;
+    final from = _position, to = _destination;
+    if (from == null || to == null) return;
     _rerouting = true;
     try {
-      await _computeRoute();
+      final plan = await _routing.plan(
+        from,
+        to.position,
+        mode: _mode,
+        maxDetourMinutes: _detourMinutes,
+      );
+      if (!mounted || !_navigating) return;
+      final current = _plan?.chosen;
+      final saving = _remainingSeconds() - plan.chosen.travelTimeSeconds;
+      final remaining =
+          _guidance?.remainingMeters ?? current?.lengthMeters ?? 0;
+      final sameRoute =
+          remaining > 0 &&
+          (plan.chosen.lengthMeters - remaining).abs() / remaining < 0.03;
+      if (force || current == null || sameRoute || saving < 60) {
+        if (force || sameRoute || current == null) await _applyPlan(plan);
+        return;
+      }
+      _proposalTimer?.cancel();
+      setState(() => _proposal = plan);
+      _beep();
+      _proposalTimer = Timer(const Duration(seconds: 20), () {
+        if (mounted) setState(() => _proposal = null);
+      });
+    } catch (_) {
+      // keep the current route when offline
     } finally {
       _rerouting = false;
       _offRouteCount = 0;
     }
+  }
+
+  void _changeModeWhileDriving(RouteMode mode) {
+    setState(() => _mode = mode);
+    _settings.setRouteMode(mode.name);
+    _rerouteTimer?.cancel();
+    final every = _mode == RouteMode.fast
+        ? const Duration(minutes: 1)
+        : Config.rerouteEvery;
+    _rerouteTimer = Timer.periodic(every, (_) => _reroute());
+    _reroute(force: true);
+  }
+
+  Future<void> _runOfflineAuto() async {
+    Place? home;
+    for (final f in _favorites) {
+      if (f.name.toLowerCase() == _homeName.toLowerCase()) home = f;
+    }
+    await _offlineAuto.run(_favorites, home: home);
   }
 
   void _updateGuidance() {
@@ -302,14 +503,16 @@ class _MapScreenState extends State<MapScreen> {
     if (g.remainingMeters < 30) {
       _beep();
       _stopNavigation();
+      _showArrival();
       return;
     }
     if (g.distanceToRoute > Config.offRouteMeters) {
-      if (++_offRouteCount >= 3) _reroute();
+      if (++_offRouteCount >= 3) _reroute(force: true);
     } else {
       _offRouteCount = 0;
     }
     _checkAlerts(g, route);
+    _checkDangerZones(g);
   }
 
   /// Sound alert when approaching a reported slowdown on the route.
@@ -320,13 +523,33 @@ class _MapScreenState extends State<MapScreen> {
       if (ahead > 0 && ahead < 1500 && !_alerted.contains(i)) {
         _alerted.add(i);
         _beep();
-        final delay = t.delaySeconds > 60 ? ' (+${formatDuration(t.delaySeconds)})' : '';
-        setState(() => _alertText = '${trafficLabel(t.kind)} dans ${formatDistance(ahead)}$delay');
+        final delay = t.delaySeconds > 60
+            ? ' (+${formatDuration(t.delaySeconds)})'
+            : '';
+        setState(
+          () => _alertText =
+              '${trafficLabel(t.kind)} dans ${formatDistance(ahead)}$delay',
+        );
         Timer(const Duration(seconds: 12), () {
           if (mounted) setState(() => _alertText = null);
         });
       }
     }
+  }
+
+  /// Legal danger-zone alert: one beep when entering a zone, plus a banner
+  /// while inside it. The camera position is never given.
+  void _checkDangerZones(GuidanceState g) {
+    var inside = false;
+    for (var i = 0; i < _zones.length; i++) {
+      final z = _zones[i];
+      if (g.alongMeters >= z.startMeters - 100 &&
+          g.alongMeters <= z.endMeters) {
+        inside = true;
+        if (_zoneAlerted.add(i)) _beep();
+      }
+    }
+    if (inside != _inZone) setState(() => _inZone = inside);
   }
 
   void _beep() {
@@ -342,32 +565,50 @@ class _MapScreenState extends State<MapScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Ajouter aux favoris'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(controller: ctrl, autofocus: true,
-              decoration: const InputDecoration(hintText: 'Maison, Boulot…')),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: ActionChip(
-              avatar: const Icon(Icons.home, size: 18),
-              label: const Text(_homeName),
-              onPressed: () => Navigator.pop(ctx, _homeName),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(hintText: 'Maison, Boulot…'),
             ),
-          ),
-        ]),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: ActionChip(
+                avatar: const Icon(Icons.home, size: 18),
+                label: const Text(_homeName),
+                onPressed: () => Navigator.pop(ctx, _homeName),
+              ),
+            ),
+          ],
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Annuler')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('Enregistrer')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Enregistrer'),
+          ),
         ],
       ),
     );
     if (name == null || name.isEmpty) return;
     // Only one "Maison": a new one replaces the old one.
     final others = name.toLowerCase() == _homeName.toLowerCase()
-        ? _favorites.where((f) => f.name.toLowerCase() != _homeName.toLowerCase())
+        ? _favorites.where(
+            (f) => f.name.toLowerCase() != _homeName.toLowerCase(),
+          )
         : _favorites;
-    setState(() => _favorites = [...others, Place(name, place.subtitle, place.position)]);
+    setState(
+      () =>
+          _favorites = [...others, Place(name, place.subtitle, place.position)],
+    );
     await _favoritesStore.save(_favorites);
+    _runOfflineAuto();
   }
 
   Future<void> _removeFavorite(Place fav) async {
@@ -390,10 +631,14 @@ class _MapScreenState extends State<MapScreen> {
       _selectDestination(home);
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-      content: Text('Cherche ton adresse (ou appui long sur la carte), puis touche ☆ et choisis « Maison ».'),
-      duration: Duration(seconds: 6),
-    ));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Cherche ton adresse (ou appui long sur la carte), puis touche ☆ et choisis « Maison ».',
+        ),
+        duration: Duration(seconds: 6),
+      ),
+    );
   }
 
   // ---------------------------------------------------------------- Offline map
@@ -419,19 +664,33 @@ class _MapScreenState extends State<MapScreen> {
       for (var i = 0; i < styles.length; i++) {
         final step = i == 0 ? 'jour' : 'nuit';
         await downloadOfflineRegion(
-          OfflineRegionDefinition(bounds: bounds, mapStyleUrl: styles[i], minZoom: 5, maxZoom: 14),
+          OfflineRegionDefinition(
+            bounds: bounds,
+            mapStyleUrl: styles[i],
+            minZoom: 5,
+            maxZoom: 14,
+          ),
           metadata: {'name': '${_destination?.name ?? 'Trajet'} ($step)'},
           onEvent: (e) {
             if (!mounted) return;
             if (e is InProgress) {
-              setState(() => _offlineStatus = 'Carte hors ligne ($step) : ${e.progress.round()} %');
+              setState(
+                () => _offlineStatus =
+                    'Carte hors ligne ($step) : ${e.progress.round()} %',
+              );
             }
           },
         );
       }
-      if (mounted) setState(() => _offlineStatus = 'Carte du trajet enregistrée hors ligne');
+      if (mounted) {
+        setState(
+          () => _offlineStatus = 'Carte du trajet enregistrée hors ligne',
+        );
+      }
     } catch (e) {
-      if (mounted) setState(() => _offlineStatus = 'Téléchargement impossible : $e');
+      if (mounted) {
+        setState(() => _offlineStatus = 'Téléchargement impossible : $e');
+      }
     }
     Timer(const Duration(seconds: 5), () {
       if (mounted && (_offlineStatus?.startsWith('Carte du') ?? false)) {
@@ -454,45 +713,65 @@ class _MapScreenState extends State<MapScreen> {
 
           return Padding(
             padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
-            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Réglages', style: Theme.of(ctx).textTheme.titleLarge),
-              const Text('Mode Chill (petites routes)'),
-              Text('Détour max accepté : ${_detourMinutes == 0 ? 'aucun' : '+$_detourMinutes min'}'),
-              Slider(
-                value: _detourMinutes.toDouble(),
-                min: 0,
-                max: 30,
-                divisions: 6,
-                label: '+$_detourMinutes min',
-                onChanged: (v) => update(() => _detourMinutes = v.round()),
-                onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
-              ),
-              const SizedBox(height: 8),
-              const Text('Thème de la carte'),
-              const SizedBox(height: 8),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'auto', label: Text('Auto'), icon: Icon(Icons.brightness_auto)),
-                  ButtonSegment(value: 'light', label: Text('Clair'), icon: Icon(Icons.light_mode)),
-                  ButtonSegment(value: 'dark', label: Text('Sombre'), icon: Icon(Icons.dark_mode)),
-                ],
-                selected: {_themeMode},
-                onSelectionChanged: (v) {
-                  update(() => _themeMode = v.first);
-                  _settings.setThemeMode(v.first);
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Trafic en temps réel sur la carte'),
-                value: _trafficLayer,
-                onChanged: (v) {
-                  update(() => _trafficLayer = v);
-                  _settings.setTrafficLayer(v);
-                  if (_styleReady) _map?.setLayerVisibility('traffic-layer', v);
-                },
-              ),
-            ]),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Réglages', style: Theme.of(ctx).textTheme.titleLarge),
+                const Text('Mode Chill (petites routes)'),
+                Text(
+                  'Détour max accepté : ${_detourMinutes == 0 ? 'aucun' : '+$_detourMinutes min'}',
+                ),
+                Slider(
+                  value: _detourMinutes.toDouble(),
+                  min: 0,
+                  max: 30,
+                  divisions: 6,
+                  label: '+$_detourMinutes min',
+                  onChanged: (v) => update(() => _detourMinutes = v.round()),
+                  onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
+                ),
+                const SizedBox(height: 8),
+                const Text('Thème de la carte'),
+                const SizedBox(height: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'auto',
+                      label: Text('Auto'),
+                      icon: Icon(Icons.brightness_auto),
+                    ),
+                    ButtonSegment(
+                      value: 'light',
+                      label: Text('Clair'),
+                      icon: Icon(Icons.light_mode),
+                    ),
+                    ButtonSegment(
+                      value: 'dark',
+                      label: Text('Sombre'),
+                      icon: Icon(Icons.dark_mode),
+                    ),
+                  ],
+                  selected: {_themeMode},
+                  onSelectionChanged: (v) {
+                    update(() => _themeMode = v.first);
+                    _settings.setThemeMode(v.first);
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Trafic en temps réel sur la carte'),
+                  value: _trafficLayer,
+                  onChanged: (v) {
+                    update(() => _trafficLayer = v);
+                    _settings.setTrafficLayer(v);
+                    if (_styleReady) {
+                      _map?.setLayerVisibility('traffic-layer', v);
+                    }
+                  },
+                ),
+              ],
+            ),
           );
         },
       ),
@@ -505,42 +784,105 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = _night ? ThemeData.dark(useMaterial3: true) : ThemeData.light(useMaterial3: true);
+    final theme = _night
+        ? ThemeData.dark(useMaterial3: true)
+        : ThemeData.light(useMaterial3: true);
     return Theme(
       data: theme,
       child: Scaffold(
         resizeToAvoidBottomInset: false,
-        body: Stack(children: [
-          MapLibreMap(
-            key: ValueKey(_night), // reload the style when switching day/night
-            styleString: _night ? Config.styleNight : Config.styleDay,
-            initialCameraPosition: const CameraPosition(target: LatLng(46.32, -0.46), zoom: 8),
-            myLocationEnabled: true,
-            myLocationRenderMode: MyLocationRenderMode.compass,
-            trackCameraPosition: false,
-            onMapCreated: (c) {
-              _map = c;
-              _styleReady = false;
-            },
-            onStyleLoadedCallback: _onStyleLoaded,
-            onMapLongClick: (_, latLng) => _selectDestination(
-                Place('Point sur la carte', '', LatLon(latLng.latitude, latLng.longitude))),
-          ),
-          SafeArea(child: _navigating ? _buildNavigationTop() : _buildSearchTop()),
-          if (_alertText != null) _buildAlert(),
-          if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
-          if (_offlineStatus != null)
-            Positioned(
-              left: 24, right: 24,
-              top: MediaQuery.of(context).padding.top + (_navigating ? 200 : 80),
-              child: Material(
-                borderRadius: BorderRadius.circular(12),
-                elevation: 4,
-                child: Padding(padding: const EdgeInsets.all(12), child: Text(_offlineStatus!)),
+        body: Stack(
+          children: [
+            MapLibreMap(
+              key: ValueKey(
+                _night,
+              ), // reload the style when switching day/night
+              styleString: _night ? Config.styleNight : Config.styleDay,
+              initialCameraPosition: const CameraPosition(
+                target: LatLng(46.32, -0.46),
+                zoom: 8,
+              ),
+              myLocationEnabled: true,
+              myLocationRenderMode: MyLocationRenderMode.compass,
+              trackCameraPosition: false,
+              onMapCreated: (c) {
+                _map = c;
+                _styleReady = false;
+              },
+              onStyleLoadedCallback: _onStyleLoaded,
+              onMapLongClick: (_, latLng) => _selectDestination(
+                Place(
+                  'Point sur la carte',
+                  '',
+                  LatLon(latLng.latitude, latLng.longitude),
+                ),
               ),
             ),
-          Align(alignment: Alignment.bottomCenter, child: SafeArea(child: _buildBottom())),
-        ]),
+            SafeArea(
+              child: _navigating ? _buildNavigationTop() : _buildSearchTop(),
+            ),
+            if (_alertText != null) _buildAlert(),
+            if (_navigating && _inZone && _alertText == null)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 130,
+                left: 24,
+                right: 24,
+                child: Material(
+                  color: const Color(0xFFFF9100),
+                  borderRadius: BorderRadius.circular(12),
+                  child: const Padding(
+                    padding: EdgeInsets.all(12),
+                    child: Row(
+                      children: [
+                        Icon(Icons.warning_amber_rounded, color: Colors.black),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Zone de danger',
+                            style: TextStyle(
+                              color: Colors.black,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
+            if (_offlineStatus != null)
+              Positioned(
+                left: 24,
+                right: 24,
+                top:
+                    MediaQuery.of(context).padding.top +
+                    (_navigating ? 200 : 80),
+                child: Material(
+                  borderRadius: BorderRadius.circular(12),
+                  elevation: 4,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(_offlineStatus!),
+                  ),
+                ),
+              ),
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_navigating && _proposal != null)
+                      _buildProposal(_proposal!),
+                    _buildBottom(),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -548,64 +890,90 @@ class _MapScreenState extends State<MapScreen> {
   Widget _buildSearchTop() {
     return Padding(
       padding: const EdgeInsets.all(12),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Material(
-          elevation: 4,
-          borderRadius: BorderRadius.circular(28),
-          child: Row(children: [
-            const SizedBox(width: 16),
-            const Icon(Icons.search),
-            Expanded(
-              child: TextField(
-                controller: _searchCtrl,
-                onChanged: _onSearchChanged,
-                decoration: const InputDecoration(
-                    hintText: 'Où va-t-on ?', border: InputBorder.none,
-                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 16)),
-              ),
-            ),
-            if (_destination != null)
-              IconButton(icon: const Icon(Icons.close), onPressed: _clearRoute),
-            IconButton(icon: const Icon(Icons.tune), onPressed: _openSettings),
-          ]),
-        ),
-        if (_results.isNotEmpty)
-          Card(
-            margin: const EdgeInsets.only(top: 8),
-            child: Column(children: [
-              for (final r in _results)
-                ListTile(
-                  leading: const Icon(Icons.place_outlined),
-                  title: Text(r.name),
-                  subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
-                  onTap: () => _selectDestination(r),
-                ),
-            ]),
-          )
-        else if (_destination == null)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Wrap(spacing: 8, children: [
-              GestureDetector(
-                onLongPress: _home == null ? null : () => _removeFavorite(_home!),
-                child: ActionChip(
-                  avatar: Icon(_home == null ? Icons.add_home_outlined : Icons.home, size: 18),
-                  label: const Text(_homeName),
-                  onPressed: _onHomeTap,
-                ),
-              ),
-              for (final f in _favorites.where((f) => f != _home))
-                GestureDetector(
-                  onLongPress: () => _removeFavorite(f),
-                  child: ActionChip(
-                    avatar: const Icon(Icons.star, size: 18),
-                    label: Text(f.name),
-                    onPressed: () => _selectDestination(f),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Material(
+            elevation: 4,
+            borderRadius: BorderRadius.circular(28),
+            child: Row(
+              children: [
+                const SizedBox(width: 16),
+                const Icon(Icons.search),
+                Expanded(
+                  child: TextField(
+                    controller: _searchCtrl,
+                    onChanged: _onSearchChanged,
+                    decoration: const InputDecoration(
+                      hintText: 'Où va-t-on ?',
+                      border: InputBorder.none,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 16,
+                      ),
+                    ),
                   ),
                 ),
-            ]),
+                if (_destination != null)
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: _clearRoute,
+                  ),
+                IconButton(
+                  icon: const Icon(Icons.tune),
+                  onPressed: _openSettings,
+                ),
+              ],
+            ),
           ),
-      ]),
+          if (_results.isNotEmpty)
+            Card(
+              margin: const EdgeInsets.only(top: 8),
+              child: Column(
+                children: [
+                  for (final r in _results)
+                    ListTile(
+                      leading: const Icon(Icons.place_outlined),
+                      title: Text(r.name),
+                      subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
+                      onTap: () => _selectDestination(r),
+                    ),
+                ],
+              ),
+            )
+          else if (_destination == null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  GestureDetector(
+                    onLongPress: _home == null
+                        ? null
+                        : () => _removeFavorite(_home!),
+                    child: ActionChip(
+                      avatar: Icon(
+                        _home == null ? Icons.add_home_outlined : Icons.home,
+                        size: 18,
+                      ),
+                      label: const Text(_homeName),
+                      onPressed: _onHomeTap,
+                    ),
+                  ),
+                  for (final f in _favorites.where((f) => f != _home))
+                    GestureDetector(
+                      onLongPress: () => _removeFavorite(f),
+                      child: ActionChip(
+                        avatar: const Icon(Icons.star, size: 18),
+                        label: Text(f.name),
+                        onPressed: () => _selectDestination(f),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -619,19 +987,47 @@ class _MapScreenState extends State<MapScreen> {
         elevation: 6,
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: Row(children: [
-            Icon(maneuverIcon(g?.next?.maneuver), color: Colors.white, size: 56),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(g == null ? '…' : formatDistance(g.distanceToNext.clamp(0, double.infinity).toDouble()),
-                    style: const TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.bold)),
-                if (g?.next?.message.isNotEmpty ?? false)
-                  Text(g!.next!.message, maxLines: 2, overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 16)),
-              ]),
-            ),
-          ]),
+          child: Row(
+            children: [
+              Icon(
+                maneuverIcon(g?.next?.maneuver),
+                color: Colors.white,
+                size: 56,
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      g == null
+                          ? '…'
+                          : formatDistance(
+                              g.distanceToNext
+                                  .clamp(0, double.infinity)
+                                  .toDouble(),
+                            ),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 30,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (g?.next?.message.isNotEmpty ?? false)
+                      Text(
+                        g!.next!.message,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -647,12 +1043,42 @@ class _MapScreenState extends State<MapScreen> {
         borderRadius: BorderRadius.circular(12),
         child: Padding(
           padding: const EdgeInsets.all(12),
-          child: Row(children: [
-            const Icon(Icons.warning_amber_rounded, color: Colors.white),
-            const SizedBox(width: 8),
-            Expanded(child: Text(_alertText!, style: const TextStyle(color: Colors.white, fontSize: 16))),
-          ]),
+          child: Row(
+            children: [
+              const Icon(Icons.warning_amber_rounded, color: Colors.white),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _alertText!,
+                  style: const TextStyle(color: Colors.white, fontSize: 16),
+                ),
+              ),
+            ],
+          ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildProposal(RoutePlan p) {
+    final saving = _remainingSeconds() - p.chosen.travelTimeSeconds;
+    return _sheet(
+      Row(
+        children: [
+          const Icon(Icons.alt_route),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Itinéraire plus rapide : ${formatDuration(saving)} de gagnées',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          TextButton(onPressed: _dismissProposal, child: const Text('Ignorer')),
+          FilledButton(
+            onPressed: _acceptProposal,
+            child: const Text('Accepter'),
+          ),
+        ],
       ),
     );
   }
@@ -660,59 +1086,105 @@ class _MapScreenState extends State<MapScreen> {
   /// Current speed and legal limit (bottom-left, like Waze).
   Widget _buildSpeed() {
     final g = _guidance;
-    final limit = (_navigating && g != null) ? _plan?.chosen.speedLimitAt(g.alongMeters) : null;
+    final limit = (_navigating && g != null)
+        ? _plan?.chosen.speedLimitAt(g.alongMeters)
+        : null;
     final speed = (_speedKmh ?? 0).round();
     final over = limit != null && speed > limit;
     return Positioned(
       left: 16,
-      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-        Material(
-          shape: const CircleBorder(),
-          elevation: 6,
-          color: over ? const Color(0xFFE53935) : Theme.of(context).colorScheme.surface,
-          child: SizedBox(
-            width: 68, height: 68,
-            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Text('$speed', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold,
-                  color: over ? Colors.white : null)),
-              Text('km/h', style: TextStyle(fontSize: 11, color: over ? Colors.white : null)),
-            ]),
-          ),
-        ),
-        if (limit != null) ...[
-          const SizedBox(width: 8),
-          Container(
-            width: 52, height: 52,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: Colors.white,
-              shape: BoxShape.circle,
-              border: Border.all(color: const Color(0xFFD32F2F), width: 6),
+      bottom:
+          MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Material(
+            shape: const CircleBorder(),
+            elevation: 6,
+            color: over
+                ? const Color(0xFFE53935)
+                : Theme.of(context).colorScheme.surface,
+            child: SizedBox(
+              width: 68,
+              height: 68,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    '$speed',
+                    style: TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                      color: over ? Colors.white : null,
+                    ),
+                  ),
+                  Text(
+                    'km/h',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: over ? Colors.white : null,
+                    ),
+                  ),
+                ],
+              ),
             ),
-            child: Text('$limit', style: const TextStyle(
-                color: Colors.black, fontSize: 18, fontWeight: FontWeight.bold)),
           ),
+          if (limit != null) ...[
+            const SizedBox(width: 8),
+            Container(
+              width: 52,
+              height: 52,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                shape: BoxShape.circle,
+                border: Border.all(color: const Color(0xFFD32F2F), width: 6),
+              ),
+              child: Text(
+                '$limit',
+                style: const TextStyle(
+                  color: Colors.black,
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ],
         ],
-      ]),
+      ),
     );
   }
 
   Widget _buildBottom() {
     if (_error != null) {
-      return _sheet(Row(children: [
-        const Icon(Icons.error_outline),
-        const SizedBox(width: 8),
-        Expanded(child: Text(_error!)),
-        IconButton(icon: const Icon(Icons.close), onPressed: () => setState(() => _error = null)),
-      ]));
+      return _sheet(
+        Row(
+          children: [
+            const Icon(Icons.error_outline),
+            const SizedBox(width: 8),
+            Expanded(child: Text(_error!)),
+            IconButton(
+              icon: const Icon(Icons.close),
+              onPressed: () => setState(() => _error = null),
+            ),
+          ],
+        ),
+      );
     }
     if (_loading && _plan == null) {
-      return _sheet(const Row(children: [
-        SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
-        SizedBox(width: 12),
-        Text('Calcul du trajet…'),
-      ]));
+      return _sheet(
+        const Row(
+          children: [
+            SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            SizedBox(width: 12),
+            Text('Calcul du trajet…'),
+          ],
+        ),
+      );
     }
     final plan = _plan;
     if (plan == null) return const SizedBox.shrink();
@@ -723,87 +1195,192 @@ class _MapScreenState extends State<MapScreen> {
       final ratio = r.lengthMeters == 0 ? 0 : remaining / r.lengthMeters;
       final secs = (r.travelTimeSeconds * ratio).round();
       final eta = DateTime.now().add(Duration(seconds: secs));
-      return _sheet(Row(children: [
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('Arrivée ${eta.hour}h${eta.minute.toString().padLeft(2, '0')}',
-                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-            Text('${formatDuration(secs)} · ${formatDistance(remaining)}'),
-          ]),
+      return _sheet(
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Arrivée ${eta.hour}h${eta.minute.toString().padLeft(2, '0')}',
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    '${formatDuration(secs)} · ${formatDistance(remaining)}',
+                  ),
+                ],
+              ),
+            ),
+            if (_loading)
+              const Padding(
+                padding: EdgeInsets.only(right: 12),
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            PopupMenuButton<RouteMode>(
+              tooltip: 'Changer de mode',
+              initialValue: _mode,
+              onSelected: _changeModeWhileDriving,
+              itemBuilder: (_) => [
+                for (final m in RouteMode.values)
+                  PopupMenuItem(value: m, child: Text(m.label)),
+              ],
+              child: Chip(
+                label: Text(_mode.label),
+                avatar: const Icon(Icons.swap_horiz, size: 18),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonal(
+              onPressed: _stopNavigation,
+              child: const Text('Arrêter'),
+            ),
+          ],
         ),
-        if (_loading) const Padding(
-          padding: EdgeInsets.only(right: 12),
-          child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
-        FilledButton.tonal(onPressed: _stopNavigation, child: const Text('Arrêter')),
-      ]));
+      );
     }
 
     final extra = plan.extraSeconds;
     final dest = _destination;
-    return _sheet(Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-      Row(children: [
-        Expanded(
-          child: Text(dest?.name ?? '', maxLines: 1, overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-        ),
-        if (dest != null && !_favorites.any((f) => f.position.toString() == dest.position.toString()))
-          IconButton(icon: const Icon(Icons.star_border), tooltip: 'Ajouter aux favoris',
-              onPressed: () => _addFavorite(dest)),
-        IconButton(icon: const Icon(Icons.download_for_offline_outlined),
-            tooltip: 'Garder la carte hors ligne', onPressed: () => _downloadOffline(r)),
-      ]),
-      const SizedBox(height: 4),
-      Text('${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
-          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-      const SizedBox(height: 4),
-      const SizedBox(height: 8),
-      SizedBox(
-        width: double.infinity,
-        child: SegmentedButton<RouteMode>(
-          showSelectedIcon: false,
-          segments: const [
-            ButtonSegment(value: RouteMode.fast, label: Text('Rapide'), icon: Icon(Icons.bolt)),
-            ButtonSegment(value: RouteMode.normal, label: Text('Normal'), icon: Icon(Icons.directions_car)),
-            ButtonSegment(value: RouteMode.chill, label: Text('Chill'), icon: Icon(Icons.landscape)),
-          ],
-          selected: {_mode},
-          onSelectionChanged: _loading
-              ? null
-              : (v) {
-                  setState(() => _mode = v.first);
-                  _settings.setRouteMode(v.first.name);
-                  _computeRoute();
-                },
-        ),
+    return _sheet(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  dest?.name ?? '',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (dest != null &&
+                  !_favorites.any(
+                    (f) => f.position.toString() == dest.position.toString(),
+                  ))
+                IconButton(
+                  icon: const Icon(Icons.star_border),
+                  tooltip: 'Ajouter aux favoris',
+                  onPressed: () => _addFavorite(dest),
+                ),
+              IconButton(
+                icon: const Icon(Icons.download_for_offline_outlined),
+                tooltip: 'Garder la carte hors ligne',
+                onPressed: () => _downloadOffline(r),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}',
+            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<RouteMode>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(
+                  value: RouteMode.fast,
+                  label: Text('Rapide'),
+                  icon: Icon(Icons.bolt),
+                ),
+                ButtonSegment(
+                  value: RouteMode.normal,
+                  label: Text('Normal'),
+                  icon: Icon(Icons.directions_car),
+                ),
+                ButtonSegment(
+                  value: RouteMode.chill,
+                  label: Text('Chill'),
+                  icon: Icon(Icons.landscape),
+                ),
+              ],
+              selected: {_mode},
+              onSelectionChanged: _loading
+                  ? null
+                  : (v) {
+                      setState(() => _mode = v.first);
+                      _settings.setRouteMode(v.first.name);
+                      _computeRoute();
+                    },
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              if (!identical(r, plan.fastest))
+                Chip(
+                  label: Text(
+                    extra <= 60
+                        ? 'aussi rapide'
+                        : '+${formatDuration(extra)} vs rapide',
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+              Chip(
+                label: Text('${(r.motorwayShare * 100).round()} % autoroute'),
+                visualDensity: VisualDensity.compact,
+              ),
+              if (r.trafficDelaySeconds > 60)
+                Chip(
+                  label: Text(
+                    'trafic +${formatDuration(r.trafficDelaySeconds)}',
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+              if (r.hasToll)
+                const Chip(
+                  label: Text('péage'),
+                  visualDensity: VisualDensity.compact,
+                ),
+              if (r.controls != null)
+                Chip(
+                  avatar: const Icon(Icons.traffic, size: 16),
+                  label: Text(
+                    '${r.controls!.signals} feux · ${r.controls!.stops} stops',
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: _loading ? null : _startNavigation,
+              icon: const Icon(Icons.navigation),
+              label: const Text('Démarrer'),
+            ),
+          ),
+        ],
       ),
-      const SizedBox(height: 8),
-      Wrap(spacing: 8, runSpacing: 4, children: [
-        if (!identical(r, plan.fastest))
-          Chip(label: Text(extra <= 60 ? 'aussi rapide' : '+${formatDuration(extra)} vs rapide'),
-              visualDensity: VisualDensity.compact),
-        Chip(label: Text('${(r.motorwayShare * 100).round()} % autoroute'), visualDensity: VisualDensity.compact),
-        if (r.trafficDelaySeconds > 60)
-          Chip(label: Text('trafic +${formatDuration(r.trafficDelaySeconds)}'), visualDensity: VisualDensity.compact),
-        if (r.hasToll) const Chip(label: Text('péage'), visualDensity: VisualDensity.compact),
-      ]),
-      const SizedBox(height: 12),
-      SizedBox(
-        width: double.infinity,
-        child: FilledButton.icon(
-          onPressed: _loading ? null : _startNavigation,
-          icon: const Icon(Icons.navigation),
-          label: const Text('Démarrer'),
-        ),
-      ),
-    ]));
+    );
   }
 
   Widget _sheet(Widget child) => Padding(
-        padding: const EdgeInsets.all(12),
-        child: Material(
-          elevation: 8,
-          borderRadius: BorderRadius.circular(20),
-          child: Padding(padding: const EdgeInsets.all(16), child: child),
-        ),
-      );
+    padding: const EdgeInsets.all(12),
+    child: Material(
+      elevation: 8,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(padding: const EdgeInsets.all(16), child: child),
+    ),
+  );
 }

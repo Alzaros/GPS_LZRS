@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../config.dart';
 import '../geo.dart';
+import 'signals.dart';
 
 /// A guidance instruction (for the arrow + distance banner).
 class Maneuver {
@@ -42,6 +43,12 @@ class RouteResult {
   final List<TrafficSection> traffic;
   final List<SpeedLimitSection> speedLimits;
 
+  /// Motorway stretches as [start, end] meters from the route start.
+  final List<(double, double)> motorwayRanges;
+
+  /// Traffic lights / stop signs on the route (Rapide mode only, if known).
+  ControlCount? controls;
+
   RouteResult({
     required this.label,
     required this.points,
@@ -53,9 +60,13 @@ class RouteResult {
     required this.maneuvers,
     required this.traffic,
     this.speedLimits = const [],
+    this.motorwayRanges = const [],
   }) : cumulated = cumulativeDistances(points);
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
+
+  bool isMotorwayAt(double alongMeters) =>
+      motorwayRanges.any((r) => alongMeters >= r.$1 && alongMeters <= r.$2);
 
   /// Legal speed limit (km/h) at [alongMeters] from the start, if known.
   int? speedLimitAt(double alongMeters) {
@@ -104,7 +115,10 @@ enum RouteMode {
 
 class RoutingService {
   final http.Client _client;
-  RoutingService([http.Client? client]) : _client = client ?? http.Client();
+  final SignalsService? _signals;
+  RoutingService([http.Client? client, SignalsService? signals])
+      : _client = client ?? http.Client(),
+        _signals = signals;
 
   /// Plans a route.
   ///
@@ -122,9 +136,12 @@ class RoutingService {
       final normal = await _route(from, to, label: 'Normal', routeType: 'eco');
       return RoutePlan(normal, normal);
     }
-    final fastest = await _route(from, to,
-        label: 'Rapide', routeType: 'fastest', alternatives: mode == RouteMode.fast ? 2 : 0);
-    if (mode == RouteMode.fast || maxDetourMinutes <= 0) return RoutePlan(fastest, fastest);
+    if (mode == RouteMode.fast) {
+      final best = await _fastest(from, to);
+      return RoutePlan(best, best);
+    }
+    final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest');
+    if (maxDetourMinutes <= 0) return RoutePlan(fastest, fastest);
 
     final candidates = <RouteResult>[fastest];
     final variants = await Future.wait([
@@ -148,6 +165,22 @@ class RoutingService {
     return RoutePlan(ok.first, fastest);
   }
 
+  /// Rapide mode: compares TomTom alternatives on live travel time plus a
+  /// small penalty per traffic light and stop sign, so a route that is
+  /// 1 min shorter on paper but crosses many lights loses to a smoother one.
+  Future<RouteResult> _fastest(LatLon from, LatLon to) async {
+    final routes = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3);
+    final signals = _signals;
+    if (signals == null) return routes.first;
+    final counts = await signals.count([for (final r in routes) r.points]);
+    if (counts == null) return routes.first;
+    for (var i = 0; i < routes.length; i++) {
+      routes[i].controls = counts[i];
+    }
+    int score(RouteResult r) => r.travelTimeSeconds + (r.controls?.penaltySeconds ?? 0);
+    return (routes..sort((a, b) => score(a).compareTo(score(b)))).first;
+  }
+
   Future<RouteResult?> _tryRoute(LatLon from, LatLon to,
       {required String label, required String routeType, List<String> extraAvoid = const []}) async {
     try {
@@ -158,6 +191,11 @@ class RoutingService {
   }
 
   Future<RouteResult> _route(LatLon from, LatLon to,
+          {required String label, required String routeType, List<String> extraAvoid = const []}) async =>
+      (await _routes(from, to, label: label, routeType: routeType, extraAvoid: extraAvoid)).first;
+
+  /// Main route and alternatives, sorted by travel time (traffic included).
+  Future<List<RouteResult>> _routes(LatLon from, LatLon to,
       {required String label,
       required String routeType,
       List<String> extraAvoid = const [],
@@ -200,14 +238,12 @@ class RoutingService {
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, label);
   }
 
-  /// Parses every returned route (main + alternatives) and keeps the one with
-  /// the shortest travel time, traffic included.
-  RouteResult _parse(Map<String, dynamic> json, String label) {
+  List<RouteResult> _parse(Map<String, dynamic> json, String label) {
     final routes = json['routes'] as List? ?? const [];
     if (routes.isEmpty) throw RoutingException('Aucun trajet trouvé.');
     final parsed = [for (final r in routes) _parseRoute(r as Map<String, dynamic>, label)]
       ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
-    return parsed.first;
+    return parsed;
   }
 
   RouteResult _parseRoute(Map<String, dynamic> route, String label) {
@@ -226,6 +262,7 @@ class RoutingService {
     var hasToll = false;
     final traffic = <TrafficSection>[];
     final speedLimits = <SpeedLimitSection>[];
+    final motorwayRanges = <(double, double)>[];
     for (final s in (route['sections'] as List? ?? const [])) {
       final m = s as Map<String, dynamic>;
       final type = (m['sectionType'] as String? ?? '').toUpperCase();
@@ -234,6 +271,7 @@ class RoutingService {
       switch (type) {
         case 'MOTORWAY':
           motorway += at(end) - at(start);
+          motorwayRanges.add((at(start), at(end)));
         case 'TOLL_ROAD':
         case 'TOLL':
           hasToll = true;
@@ -272,6 +310,7 @@ class RoutingService {
       maneuvers: maneuvers,
       traffic: traffic,
       speedLimits: speedLimits,
+      motorwayRanges: motorwayRanges,
     );
   }
 }

@@ -15,13 +15,15 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Sound alerts**: jams, road works, closures reported on the route.
 - **Favourites**: a built-in "Maison" (home) shortcut plus your own; star a destination to save it, long-press a chip to delete it.
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
-- **Offline map**: download the map around a route (day and night styles, zoom 5 to 14) for areas without mobile data. Routing and traffic still need a connection.
+- **Offline map**: download the map around a route (button on the route card), and automatic downloads on Wi-Fi around favourites (home area, and home-to-favourite boxes), refreshed every 30 days. Routing and traffic still need a connection.
+- **While driving**: if traffic reveals a route at least 1 min faster, it is offered (accept / ignore); the mode can be changed from the bottom bar. On arrival, the real trip time is shown against the forecast.
 - **Search**: Photon geocoder (OpenStreetMap). Long-press the map to route to any point.
+
+- **Danger zones**: legal speed-camera zones from the official fixed camera list (Ministère de l'Intérieur, data.gouv.fr, refreshed weekly, cached offline): 4 km on motorways, 300 m in town, 2 km elsewhere, with the camera at a random place inside. One beep on entry and a banner while inside. Exact camera positions are never shown.
 
 ## Planned
 
 - Toll saver option: suggest up to 3 exit/re-entry points when it saves at least 2 EUR. Class-1 price data for ASF, APRR and AREA is ready in [`assets/tolls/`](assets/tolls/README.md); Cofiroute, Escota and Sanef still to add.
-- Legal "danger zone" alerts from the official speed camera list (data.gouv.fr), never exact positions.
 - Self-hosted routing (GraphHopper or Valhalla) with a custom profile.
 - CarPlay (requires a paid Apple developer account and an Apple entitlement).
 
@@ -29,7 +31,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 1. Create a free TomTom key at developer.tomtom.com.
 2. Add it as the `TOMTOMSECRET` repository secret (Settings > Secrets and variables > Actions).
-3. Every push to `main` builds an unsigned `GPS_LZRS.ipa` on a macOS runner and publishes it in **Releases**.
+3. Builds are manual: Actions > "iOS build" > Run workflow. It builds an unsigned `GPS_LZRS.ipa` on a macOS runner and publishes it in **Releases**.
 
 ## Install on iPhone (AltStore)
 
