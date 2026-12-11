@@ -717,39 +717,36 @@ class RoutingService {
 /// minutes in a jam.
 int jamAwareSeconds(RouteResult r) => r.travelTimeSeconds + r.trafficDelaySeconds;
 
+/// Chill: what one km on a motorway / trunk / A.. / N.. road "costs" in
+/// seconds. A départementale wins when it loses less than this per km of
+/// big road avoided (Alban: favour départementales when the time lost is
+/// negligible). 20 s/km: avoiding 10 km of nationale is worth 3 min 20.
+const bigRoadSecondsPerKm = 20;
+
+/// Chill score of [r]: live time (jams counted double) plus the big-road
+/// coefficient. Lower is better.
+int chillScore(RouteResult r) =>
+    jamAwareSeconds(r) + ((r.majorRoadMeters ?? r.motorwayMeters) / 1000 * bigRoadSecondsPerKm).round();
+
 /// Chill choice among engine routes (index 0 = fastest, never picked): the
-/// one with the least motorway / trunk / A.. / N.. road (per started
-/// kilometre), then the quickest, among those within [limitSeconds] (jam
+/// best [chillScore] among those within [limitSeconds] (detour slider, jam
 /// minutes counted double) and the distance cap. -1 when none qualifies.
 int calmestIndex(List<RouteResult> routes, int limitSeconds, bool Function(RouteResult) fits) {
   var best = -1;
   for (var i = 1; i < routes.length; i++) {
     final r = routes[i];
     if (jamAwareSeconds(r) > limitSeconds || !fits(r)) continue;
-    if (best < 0) {
-      best = i;
-      continue;
-    }
-    final b = routes[best];
-    final km = ((r.majorRoadMeters ?? r.motorwayMeters) / 1000).ceil();
-    final bestKm = ((b.majorRoadMeters ?? b.motorwayMeters) / 1000).ceil();
-    if (km < bestKm || (km == bestKm && jamAwareSeconds(r) < jamAwareSeconds(b))) best = i;
+    if (best < 0 || chillScore(r) < chillScore(routes[best])) best = i;
   }
   return best;
 }
 
-/// Chill choice: the route with the least motorway (in 5% buckets, then the
-/// quickest) among those costing at most [maxDetourMinutes] more than
-/// [fastest].
+/// Chill choice (TomTom routes): the best [chillScore] among those costing
+/// at most [maxDetourMinutes] more than [fastest].
 RouteResult pickChill(List<RouteResult> candidates, RouteResult fastest, int maxDetourMinutes) {
   final limit = fastest.travelTimeSeconds + maxDetourMinutes * 60;
   final ok = candidates.where((r) => r.travelTimeSeconds <= limit).toList()
-    ..sort((a, b) {
-      final sa = (a.motorwayShare * 20).round();
-      final sb = (b.motorwayShare * 20).round();
-      if (sa != sb) return sa.compareTo(sb);
-      return a.travelTimeSeconds.compareTo(b.travelTimeSeconds);
-    });
+    ..sort((a, b) => chillScore(a).compareTo(chillScore(b)));
   return ok.isEmpty ? fastest : ok.first;
 }
 
@@ -769,27 +766,24 @@ List<RouteResult> distinctRoutes(List<RouteResult> routes) {
   return kept;
 }
 
-/// Chill alternatives: those within [limitSeconds] first, least big road
-/// first (per started km), then the quickest; slower ones after.
+/// Chill alternatives: those within [limitSeconds] first, best
+/// [chillScore] first; slower ones after.
 List<RouteResult> chillOrder(List<RouteResult> routes, int limitSeconds) {
-  int km(RouteResult r) => ((r.majorRoadMeters ?? r.motorwayMeters) / 1000).ceil();
   final inLimit = routes.where((r) => jamAwareSeconds(r) <= limitSeconds).toList()
-    ..sort((a, b) {
-      final c = km(a).compareTo(km(b));
-      return c != 0 ? c : jamAwareSeconds(a).compareTo(jamAwareSeconds(b));
-    });
+    ..sort((a, b) => chillScore(a).compareTo(chillScore(b)));
   final slower = routes.where((r) => jamAwareSeconds(r) > limitSeconds).toList()
     ..sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)));
   return [...inLimit, ...slower];
 }
 
-/// Makes the modes show different routes: in Normal, then in Chill, the
-/// alternatives that another mode already shows move behind the new ones.
-/// Each mode keeps its own first choice.
+/// Makes the modes show different routes. Normal is the reference; Rapide
+/// (our engine) is there to find other optimal routes, so its alternatives
+/// that Normal already shows move behind new ones, then the same for Chill.
+/// Each mode keeps its own first choice: similar routes may still appear.
 Map<RouteMode, RoutePlan> separateModes(Map<RouteMode, RoutePlan> plans) {
   final shown = <RouteResult>[];
   final out = <RouteMode, RoutePlan>{};
-  for (final mode in RouteMode.values) {
+  for (final mode in const [RouteMode.normal, RouteMode.fast, RouteMode.chill]) {
     final p = plans[mode];
     if (p == null) continue;
     final alternatives = distinctRoutes([p.chosen, ...p.alternatives]).skip(1).toList();

@@ -427,11 +427,16 @@ void main() {
         traffic: const [])
       ..majorRoadMeters = major;
     final routes = [r(1800, 20000), r(2000, 8000), r(2300, 1500), r(2500, 0), r(2100, 1200)];
-    // Limit 40 min: 2500 s is too slow; 2100 s and 2300 s both have 2 km of
-    // big road, the quicker one wins.
+    // Limit 40 min: 2500 s is too slow. 2100 s with 1.2 km of big road
+    // (score 2124) beats 2000 s with 8 km (2160) and 2300 s with 1.5 km.
     expect(calmestIndex(routes, 2400, (_) => true), 4);
-    expect(calmestIndex(routes, 2600, (_) => true), 3);
+    // 2500 s with no big road at all is 6 min 40 slower to avoid 1.2 km:
+    // not negligible, still 2100 s.
+    expect(calmestIndex(routes, 2600, (_) => true), 4);
     expect(calmestIndex(routes, 1900, (_) => true), -1);
+    // Avoiding 10 km of nationale for 2 more minutes: the départementale.
+    final n = [r(1800, 20000), r(1900, 10000), r(2020, 0)];
+    expect(calmestIndex(n, 2400, (_) => true), 2);
   });
 
   test('big roads: motorway, trunk, A.. and N.. numbers', () {
