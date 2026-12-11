@@ -42,4 +42,12 @@ void main() {
         .reduce((a, b) => a < b ? a : b);
     expect(fastest, inInclusiveRange(14 * 60, 25 * 60));
   });
+
+  test('preview search finds any street by name', () {
+    final roads = DemoRoads.parse(
+        jsonDecode(File('web/preview/roads.json').readAsStringSync()) as Map<String, dynamic>);
+    final hits = roads.findStreets('3 rue de la paix');
+    expect(hits.map((h) => h.$1), contains('Rue de la Paix'));
+    expect(roads.findStreets('fondaudege').single.$1, 'Rue Fondaudège');
+  });
 }

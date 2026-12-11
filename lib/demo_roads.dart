@@ -53,6 +53,40 @@ class DemoRoads {
     );
   }
 
+  /// Preview search: streets whose name contains every word of [query]
+  /// (accents and case ignored, a leading house number skipped), as
+  /// (name, position in the middle of the street), up to [limit].
+  List<(String, LatLon)> findStreets(String query, {int limit = 8}) {
+    final words = normalize(query)
+        .replaceFirst(RegExp(r'^\d+\s*(bis|ter)?\s*,?\s*'), '')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.length > 1)
+        .toList();
+    if (words.isEmpty) return const [];
+    final out = <(String, LatLon)>[];
+    final seen = <String>{};
+    for (final r in roads) {
+      final name = r.$3;
+      if (name.isEmpty || seen.contains(name)) continue;
+      final n = normalize(name);
+      if (!words.every(n.contains)) continue;
+      seen.add(name);
+      out.add((name, r.$4[r.$4.length ~/ 2]));
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  static String normalize(String s) => s
+      .toLowerCase()
+      .replaceAll(RegExp('[éèêë]'), 'e')
+      .replaceAll(RegExp('[àâä]'), 'a')
+      .replaceAll(RegExp('[îï]'), 'i')
+      .replaceAll(RegExp('[ôö]'), 'o')
+      .replaceAll(RegExp('[ùûü]'), 'u')
+      .replaceAll('ç', 'c')
+      .replaceAll(RegExp("[-']"), ' ');
+
   bool contains(LatLon p) => p.lon >= bbox[0] && p.lat >= bbox[1] && p.lon <= bbox[2] && p.lat <= bbox[3];
 
   // ------------------------------------------------------------------ map

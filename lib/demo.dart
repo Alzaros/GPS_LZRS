@@ -57,21 +57,19 @@ class Demo {
   ];
 
   static List<Place> search(String query, LatLon? near) {
-    String norm(String s) => s
-        .toLowerCase()
-        .replaceAll(RegExp('[éèêë]'), 'e')
-        .replaceAll(RegExp('[àâ]'), 'a')
-        .replaceAll(RegExp('[îï]'), 'i')
-        .replaceAll(RegExp('[ôö]'), 'o')
-        .replaceAll(RegExp('[ùû]'), 'u');
-    final q = norm(query.trim());
+    final q = DemoRoads.normalize(query.trim());
     final from = near ?? start;
     final hits = _places
-        .where((p) => norm('${p.name} ${p.subtitle}').contains(q))
-        .toList()
-      ..sort((a, b) => distanceMeters(from, a.position).compareTo(distanceMeters(from, b.position)));
+        .where((p) => DemoRoads.normalize('${p.name} ${p.subtitle}').contains(q))
+        .toList();
+    // Any Bordeaux street of the preview map, by name ("3 rue de la paix").
+    for (final (name, pos) in DemoRoads.loaded?.findStreets(query) ?? const <(String, LatLon)>[]) {
+      if (hits.any((h) => h.name == name)) continue;
+      hits.add(Place(name, 'Bordeaux', pos));
+    }
+    hits.sort((a, b) => distanceMeters(from, a.position).compareTo(distanceMeters(from, b.position)));
     return [
-      for (final p in hits)
+      for (final p in hits.take(10))
         Place(p.name, '${p.subtitle} · ${formatDistance(distanceMeters(from, p.position))}', p.position),
     ];
   }
