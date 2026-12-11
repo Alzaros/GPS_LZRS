@@ -18,55 +18,107 @@ class Place {
       Place(j['name'] as String, j['subtitle'] as String? ?? '', LatLon.fromJson(j));
 }
 
+/// Thrown when every search provider failed (network, refused key...), so
+/// the screen can say why instead of "no results".
+class SearchException implements Exception {
+  final List<String> failures;
+  SearchException(this.failures);
+  @override
+  String toString() => failures.join(' · ');
+}
+
 /// Address and place search.
 ///
-/// TomTom Search first: addresses and points of interest (shops, fuel...),
-/// nearest first around the car, so "Carrefour" lists the nearby stores.
-/// Photon (OpenStreetMap, no key) is the fallback when TomTom fails.
+/// Two providers are asked at the same time and their answers merged:
+/// - IGN Géoplateforme (official French address base BAN + IGN points of
+///   interest, free, no key): the reference for "3 rue de la Paix";
+/// - TomTom Search: shops, fuel stations, restaurants ("Carrefour"),
+///   nearest first around the car.
+/// Photon (OpenStreetMap) is only asked when both found nothing.
 class GeocodingService {
   final http.Client _client;
   GeocodingService([http.Client? client]) : _client = client ?? http.Client();
+
+  static const _headers = {'User-Agent': 'GPS-LZRS/1.0 (personal navigation app)'};
+  static const _timeout = Duration(seconds: 8);
 
   Future<List<Place>> search(String query, {LatLon? near}) async {
     final q = query.trim();
     if (q.length < 3) return const [];
     if (Demo.enabled) return Demo.search(q, near);
-    if (Config.tomtomKey.isNotEmpty) {
+    final failures = <String>[];
+    Future<List<Place>> guard(String name, Future<List<Place>> Function() f) async {
       try {
-        final r = await searchTomTom(q, near: near);
-        if (r.isNotEmpty) return r;
-      } catch (_) {
-        // Photon below
+        return await f();
+      } catch (e) {
+        failures.add('$name: $e');
+        return const <Place>[];
       }
     }
-    return searchPhoton(q, near: near);
+
+    final answers = await Future.wait([
+      guard('IGN', () => searchIgn(q, near: near)),
+      if (Config.tomtomKey.isNotEmpty) guard('TomTom', () => searchTomTom(q, near: near)),
+    ]);
+    final ign = answers[0];
+    final tomtom = answers.length > 1 ? answers[1] : const <Place>[];
+    final merged = mergePlaces(
+      looksLikeAddress(q) ? [ign, tomtom] : [tomtom, ign],
+      limit: 10,
+    );
+    if (merged.isNotEmpty) return merged;
+    final photon = await guard('Photon', () => searchPhoton(q, near: near));
+    if (photon.isNotEmpty) return photon;
+    if (failures.length >= answers.length + 1) throw SearchException(failures);
+    return const [];
   }
 
   Future<List<Place>> searchTomTom(String query, {LatLon? near}) async {
-    final uri = Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(query)}.json', {
-      'key': Config.tomtomKey,
-      'language': L10n.tomtomLanguage,
-      'limit': '8',
-      'typeahead': 'true',
-      'countrySet': 'FR',
-      if (near != null) 'lat': near.lat.toString(),
-      if (near != null) 'lon': near.lon.toString(),
-    });
-    final res = await _client.get(uri).timeout(const Duration(seconds: 10));
-    if (res.statusCode != 200) throw http.ClientException('TomTom search ${res.statusCode}');
+    // The query is one path segment: Uri encodes it once (encoding it
+    // ourselves first sent "3%2520rue..." and TomTom found nothing).
+    final uri = Uri(
+      scheme: 'https',
+      host: 'api.tomtom.com',
+      pathSegments: ['search', '2', 'search', '$query.json'],
+      queryParameters: {
+        'key': Config.tomtomKey,
+        'language': L10n.tomtomLanguage,
+        'limit': '8',
+        'typeahead': 'true',
+        'countrySet': 'FR',
+        if (near != null) 'lat': near.lat.toString(),
+        if (near != null) 'lon': near.lon.toString(),
+      },
+    );
+    final res = await _client.get(uri).timeout(_timeout);
+    if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
     return parseTomTomSearch(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
+  }
+
+  /// IGN Géoplateforme geocoder (replaces api-adresse.data.gouv.fr).
+  Future<List<Place>> searchIgn(String query, {LatLon? near}) async {
+    final uri = Uri.https('data.geopf.fr', '/geocodage/search', {
+      'q': query,
+      'index': 'address,poi',
+      'limit': '8',
+      if (near != null) 'lat': near.lat.toStringAsFixed(5),
+      if (near != null) 'lon': near.lon.toStringAsFixed(5),
+    });
+    final res = await _client.get(uri, headers: _headers).timeout(_timeout);
+    if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
+    return parseIgnSearch(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, near: near);
   }
 
   Future<List<Place>> searchPhoton(String query, {LatLon? near}) async {
     final uri = Uri.https('photon.komoot.io', '/api/', {
       'q': query,
-      'lang': L10n.lang,
+      if (L10n.lang == 'fr' || L10n.lang == 'en') 'lang': L10n.lang,
       'limit': '6',
       if (near != null) 'lat': near.lat.toString(),
       if (near != null) 'lon': near.lon.toString(),
     });
-    final res = await _client.get(uri).timeout(const Duration(seconds: 10));
-    if (res.statusCode != 200) return const [];
+    final res = await _client.get(uri, headers: _headers).timeout(_timeout);
+    if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
     final json = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
     return [
       for (final f in json['features'] as List? ?? const [])
@@ -85,6 +137,79 @@ class GeocodingService {
     ].where((s) => s.isNotEmpty).join(', ');
     return Place(name, subtitle, LatLon((c[1] as num).toDouble(), (c[0] as num).toDouble()));
   }
+}
+
+/// True when [q] reads like a street address ("3 rue de la paix", "allée
+/// des pins"): official addresses are then listed before shops.
+bool looksLikeAddress(String q) {
+  final s = q.trim().toLowerCase();
+  if (RegExp(r'^\d+\s*(bis|ter)?\b').hasMatch(s)) return true;
+  return RegExp(r'\b(rue|avenue|av|bd|boulevard|chemin|place|allée|allee|impasse|route|cours|quai|square|lotissement|résidence|residence|lieu-dit)\b')
+      .hasMatch(s);
+}
+
+/// Concatenates [lists] in order, dropping a place that repeats one already
+/// kept (same spot within 40 m and the same first word).
+List<Place> mergePlaces(List<List<Place>> lists, {int limit = 10}) {
+  String key(String s) => s.toLowerCase().split(RegExp(r'[\s,]+')).firstWhere((w) => w.isNotEmpty, orElse: () => '');
+  final out = <Place>[];
+  for (final list in lists) {
+    for (final p in list) {
+      final dup = out.any((o) =>
+          distanceMeters(o.position, p.position) < 40 && key(o.name) == key(p.name));
+      if (!dup) out.add(p);
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+/// IGN Géoplateforme answer (GeoJSON) to places. Address results carry
+/// `label`/`name`/`postcode`/`city`; points of interest have lists for
+/// `name`, `postcode` and `city`, and a `toponym`.
+List<Place> parseIgnSearch(Map<String, dynamic> json, {LatLon? near}) {
+  String? first(Object? v) {
+    if (v is String) return v.isEmpty ? null : v;
+    if (v is List) {
+      for (final e in v) {
+        if (e is String && e.isNotEmpty) return e;
+      }
+    }
+    return null;
+  }
+
+  final out = <Place>[];
+  for (final f in json['features'] as List? ?? const []) {
+    final feature = f as Map<String, dynamic>;
+    final geometry = feature['geometry'] as Map<String, dynamic>?;
+    final c = geometry?['coordinates'] as List?;
+    if (c == null || c.length < 2) continue;
+    final pos = LatLon((c[1] as num).toDouble(), (c[0] as num).toDouble());
+    final p = feature['properties'] as Map<String, dynamic>? ?? const {};
+    final type = p['_type'] as String? ?? (p.containsKey('toponym') ? 'poi' : 'address');
+    final city = [first(p['postcode']), first(p['city'])].whereType<String>().join(' ');
+    final String name;
+    final List<String> details;
+    if (type == 'poi') {
+      name = first(p['toponym']) ?? first(p['name']) ?? tr('Lieu', 'Place');
+      final category = first(p['category']);
+      details = [?category, if (city.isNotEmpty) city];
+    } else {
+      final kind = p['type'] as String?;
+      // Street or house number: "3 Rue de la Paix" + "33000 Bordeaux".
+      // Town: "Saintes" + department/region context.
+      name = first(p['name']) ?? first(p['label']) ?? tr('Adresse', 'Address');
+      details = [
+        if (kind == 'municipality') ?first(p['context']) else if (city.isNotEmpty) city,
+      ];
+    }
+    final subtitle = [
+      ...details,
+      if (near != null) formatDistance(distanceMeters(near, pos)),
+    ].join(' · ');
+    out.add(Place(name, subtitle, pos));
+  }
+  return out;
 }
 
 

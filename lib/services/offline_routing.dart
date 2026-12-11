@@ -39,8 +39,10 @@ class EngineProfile {
   /// Rapide: fastest legal route, any road.
   static const fastest = EngineProfile('Rapide', useHighways: 1.0);
 
-  /// Normal: Valhalla's balanced default, slightly drawn to the direct line.
-  static const normal = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.2);
+  /// Normal: balanced between time and kilometres (fuel), main roads
+  /// welcome but not sought, tolls a little avoided. Clearly different from
+  /// Rapide (pure time) and Chill (no big roads).
+  static const normal = EngineProfile('Normal', useHighways: 0.5, useTolls: 0.3, useDistance: 0.4);
 
   /// Shortest distance: only the reference for the "never more than twice
   /// the distance" rule.
@@ -55,6 +57,19 @@ class EngineProfile {
     EngineProfile('Chill', useHighways: 0.1, useTolls: 0.3),
     EngineProfile('Chill', useHighways: 0.3, useTolls: 0.4),
   ];
+
+  /// The same profile asking the engine for [n] alternates as well.
+  EngineProfile withAlternates(int n) => EngineProfile(
+        label,
+        useHighways: useHighways,
+        useTolls: useTolls,
+        useDistance: useDistance,
+        shortest: shortest,
+        excludeTolls: excludeTolls,
+        excludeHighways: excludeHighways,
+        excludeFerries: excludeFerries,
+        alternates: n,
+      );
 
   /// The same profile with the per-trip exclusions added.
   EngineProfile withAvoid(RouteAvoid avoid) {

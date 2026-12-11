@@ -76,30 +76,21 @@ class Demo {
     ];
   }
 
-  static double _ecoCost(RouteResult r) => r.travelTimeSeconds + r.motorwayMeters * 0.06;
-
   /// Three plausible routes: a direct one and two that bend to each side.
   static RoutePlan plan(LatLon from, LatLon to, RouteMode mode,
       {bool alternatives = true, RouteAvoid avoid = const RouteAvoid()}) {
     final streets = DemoRoads.loaded;
     if (streets != null && streets.contains(from) && streets.contains(to)) {
-      final routes = streets.routes(from, to, mode, avoid)
-        ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+      final routes = streets.routes(from, to, mode, avoid);
       if (routes.isNotEmpty) {
-        // Same routes and times in every mode; only the preselection changes.
-        final fastest = routes.first;
-        final chosen = switch (mode) {
-          RouteMode.fast => fastest,
-          // Eco: up to 1 min slower for 1 km less motorway.
-          RouteMode.normal => routes.reduce((a, b) =>
-              _ecoCost(b) < _ecoCost(a) ? b : a),
-          // Calmest within the detour budget (2x the fastest time here).
-          RouteMode.chill => routes
-              .where((r) => r.travelTimeSeconds <= fastest.travelTimeSeconds * 2)
-              .reduce((a, b) => b.motorwayShare < a.motorwayShare ? b : a),
-        };
-        return RoutePlan(chosen, fastest,
-            alternatives ? routes.where((r) => !identical(r, chosen)).toList() : const []);
+        // Each mode has its own 3 routes; Rapide lists them quickest first,
+        // the others keep their mode's preference order.
+        if (mode == RouteMode.fast) {
+          routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+        }
+        final chosen = routes.first;
+        final fastest = routes.reduce((a, b) => b.travelTimeSeconds < a.travelTimeSeconds ? b : a);
+        return RoutePlan(chosen, fastest, alternatives ? routes.skip(1).toList() : const []);
       }
     }
     final direct = distanceMeters(from, to);

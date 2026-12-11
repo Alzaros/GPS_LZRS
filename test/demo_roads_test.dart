@@ -23,7 +23,7 @@ void main() {
     expect(sw.elapsedMilliseconds, lessThan(3000));
   });
 
-  test('same trip gives the same routes and times in every mode', () {
+  test('each mode gives its own three routes, at realistic city times', () {
     final roads = DemoRoads.parse(
         jsonDecode(File('web/preview/roads.json').readAsStringSync()) as Map<String, dynamic>);
     const gambetta = LatLon(44.8412, -0.5800), merignac = LatLon(44.8386, -0.6455);
@@ -31,8 +31,10 @@ void main() {
           for (final r in roads.routes(gambetta, merignac, m, const RouteAvoid()))
             '${r.lengthMeters.round()}/${r.travelTimeSeconds}'
         ];
-    expect(sig(RouteMode.normal), sig(RouteMode.fast));
-    expect(sig(RouteMode.chill), sig(RouteMode.fast));
+    for (final m in RouteMode.values) {
+      expect(sig(m).length, 3, reason: m.name);
+    }
+    expect(sig(RouteMode.chill), isNot(sig(RouteMode.fast)));
     // About 6 km across town: realistic city time, not legal-speed time.
     final fastest = roads
         .routes(gambetta, merignac, RouteMode.fast, const RouteAvoid())

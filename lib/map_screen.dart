@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -18,6 +17,7 @@ import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
 import 'services/routing.dart';
+import 'services/alert_sound.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
 import 'services/signals.dart';
@@ -50,7 +50,7 @@ class _MapScreenState extends State<MapScreen> {
   TollPlan? _tollPlan;
   final Set<int> _tollAlerted = {};
   StreamSubscription<bool>? _wifiSub;
-  final _beepPlayer = AudioPlayer();
+  final _alertSound = AlertSound();
   double? _autoZoom;
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
@@ -90,7 +90,20 @@ class _MapScreenState extends State<MapScreen> {
   int _routeRequest = 0;
 
   /// Per-trip options (unticked for each new destination).
-  RouteAvoid _avoid = const RouteAvoid();
+  /// Per mode, because Chill starts with "Sans autoroute" ticked. Tolls
+  /// and ferries ticks apply to every mode.
+  Map<RouteMode, RouteAvoid> _avoids = _defaultAvoids();
+  RouteAvoid get _avoid => _avoids[_mode] ?? const RouteAvoid();
+
+  static Map<RouteMode, RouteAvoid> _defaultAvoids() => {
+        RouteMode.fast: const RouteAvoid(),
+        RouteMode.normal: const RouteAvoid(),
+        RouteMode.chill: const RouteAvoid(motorways: true),
+      };
+
+  /// The 3 modes' plans (3 routes each) computed before departure, so the
+  /// mode buttons switch instantly.
+  Map<RouteMode, RoutePlan> _plans = const {};
   bool _searching = false;
   String? _searchMessage;
   bool _loading = false;
@@ -111,7 +124,9 @@ class _MapScreenState extends State<MapScreen> {
   final List<double> _alertedJams = [];
   List<DangerZone> _zones = const [];
   final List<double> _alertedZones = [];
-  bool _inZone = false;
+  /// Danger-zone banner ("dans 450 m" / "encore 1,2 km"), null when no
+  /// zone is near. Stays up from 500 m before the zone to its end.
+  String? _zoneText;
   String? _alertText;
   Timer? _alertTimer;
   RoutePlan?
@@ -124,14 +139,9 @@ class _MapScreenState extends State<MapScreen> {
   void initState() {
     super.initState();
     _loadSettings();
-    // Alerts mix with music and keep playing when the phone is locked.
-    _beepPlayer.setAudioContext(AudioContext(
-      iOS: AudioContextIOS(
-        category: AVAudioSessionCategory.playback,
-        options: const {AVAudioSessionOptions.mixWithOthers, AVAudioSessionOptions.duckOthers},
-      ),
-    ));
-    _beepPlayer.setReleaseMode(ReleaseMode.stop);
+    // Alerts mix with music and keep playing when the phone is locked; the
+    // music is lowered during the beep only.
+    _alertSound.init();
     _startLocation();
     // Automatic day/night switch.
     _nightTimer = Timer.periodic(const Duration(minutes: 1), (_) {
@@ -148,7 +158,7 @@ class _MapScreenState extends State<MapScreen> {
     _demoTimer?.cancel();
     _debounce?.cancel();
     _wifiSub?.cancel();
-    _beepPlayer.dispose();
+    _alertSound.dispose();
     _proposalTimer?.cancel();
     _alertTimer?.cancel();
     _searchCtrl.dispose();
@@ -388,6 +398,19 @@ class _MapScreenState extends State<MapScreen> {
         lineJoin: 'round',
       ),
     );
+    // Danger zones of the route, in purple (the jams stay red above).
+    await map.addGeoJsonSource('route-danger', _linesOf(const []));
+    await map.addLineLayer(
+      'route-danger',
+      'route-danger-layer',
+      const LineLayerProperties(
+        lineColor: '#8E24AA',
+        lineWidth: 7,
+        lineCap: 'round',
+        lineJoin: 'round',
+      ),
+      belowLayerId: 'route-traffic-layer',
+    );
     if (Demo.enabled) {
       await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
       await map.addCircleLayer(
@@ -473,7 +496,15 @@ class _MapScreenState extends State<MapScreen> {
     await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
     await map.setGeoJsonSource('route-traffic', _linesOf(_jamStretches(plan?.chosen)));
+    await map.setGeoJsonSource('route-danger', _linesOf(_dangerStretches(plan?.chosen)));
   }
+
+  List<List<LatLon>> _dangerStretches(RouteResult? r) => r == null
+      ? const []
+      : [
+          for (final z in _zones)
+            if (sliceLine(r.points, r.cumulated, z.startMeters, z.endMeters) case final l when l.length >= 2) l,
+        ];
 
   Future<void> _fitRoute(RouteResult r) async {
     var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0;
@@ -530,11 +561,12 @@ class _MapScreenState extends State<MapScreen> {
         _results = res;
         _searchMessage = res.isEmpty ? tr('Aucun résultat pour « $q ».', 'No results for "$q".') : null;
       });
-    } catch (_) {
+    } catch (e) {
       if (mounted && _searchCtrl.text == q) {
+        // Give the providers' errors: "no connection" hid the real cause.
         setState(() => _searchMessage = tr(
-              'Recherche impossible (pas de connexion ?).',
-              'Search failed (no connection?).',
+              'Recherche impossible (pas de connexion ?)\n$e',
+              'Search failed (no connection?)\n$e',
             ));
       }
     } finally {
@@ -550,7 +582,8 @@ class _MapScreenState extends State<MapScreen> {
       _tollPlan = null;
       _tollAlerted.clear();
       _destination = place;
-      _avoid = const RouteAvoid();
+      _avoids = _defaultAvoids();
+      _plans = const {};
       _results = [];
       _searchMessage = null;
       _searchCtrl.text = place.name;
@@ -572,14 +605,29 @@ class _MapScreenState extends State<MapScreen> {
     });
     final request = ++_routeRequest;
     try {
-      final plan = await _routing.plan(
-        from,
-        to.position,
-        mode: _mode,
-        maxDetourMinutes: _detourMinutes,
-        alternatives: !_navigating,
-        avoid: _avoid,
-      );
+      final RoutePlan plan;
+      if (_navigating) {
+        plan = await _routing.plan(
+          from,
+          to.position,
+          mode: _mode,
+          maxDetourMinutes: _detourMinutes,
+          avoid: _avoid,
+        );
+      } else {
+        // Before departure: 3 routes in each of the 3 modes.
+        final mode = _mode;
+        final plans = await _routing.planAll(
+          from,
+          to.position,
+          mode: mode,
+          maxDetourMinutes: _detourMinutes,
+          avoidFor: (m) => _avoids[m] ?? const RouteAvoid(),
+        );
+        if (!mounted || request != _routeRequest || _destination != to) return;
+        _plans = plans;
+        plan = plans[_mode] ?? plans.values.first;
+      }
       // Destination cleared or changed meanwhile: drop this result.
       if (!mounted || request != _routeRequest || _destination != to) return;
       await _applyPlan(plan, fit: fit);
@@ -607,7 +655,10 @@ class _MapScreenState extends State<MapScreen> {
     // Danger zones are computed in the background (camera list may download once).
     (Demo.enabled ? Future.value(Demo.zones(plan.chosen)) : _dangerZones.zonesFor(plan.chosen))
         .then((z) {
-      if (mounted && identical(_plan, plan)) setState(() => _zones = z);
+      if (mounted && identical(_plan, plan)) {
+        setState(() => _zones = z);
+        _drawRoute();
+      }
     });
     await _drawRoute();
     if (fit) await _fitRoute(plan.chosen);
@@ -626,7 +677,8 @@ class _MapScreenState extends State<MapScreen> {
       _tollPlan = null;
       _tollSaverOn = false;
       _tollDismissed = false;
-      _avoid = const RouteAvoid();
+      _avoids = _defaultAvoids();
+      _plans = const {};
       _searchCtrl.clear();
     });
     _drawRoute();
@@ -636,13 +688,16 @@ class _MapScreenState extends State<MapScreen> {
   void _chooseRoute(RouteResult r) {
     final plan = _plan;
     if (plan == null || identical(plan.chosen, r)) return;
-    _applyPlan(plan.choose(r));
+    final chosen = plan.choose(r);
+    if (_plans.containsKey(_mode)) _plans = {..._plans, _mode: chosen};
+    _applyPlan(chosen);
   }
 
   // ---------------------------------------------------------------- Navigation
 
   void _startNavigation() {
     setState(() {
+      _plans = const {}; // rerouting while driving makes them stale
       _navigating = true;
       _following = true;
       _offRouteCount = 0;
@@ -670,7 +725,7 @@ class _MapScreenState extends State<MapScreen> {
       _navigating = false;
       _guidance = null;
       _alertText = null;
-      _inZone = false;
+      _zoneText = null;
       _proposal = null;
     });
     _proposalTimer?.cancel();
@@ -840,21 +895,23 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
-  /// Legal danger-zone alert: one beep when entering a zone, plus a banner
-  /// while inside it. The camera position is never given.
+  /// Legal danger-zone alert: one beep 500 m before the zone, then a
+  /// banner until its end ("dans 450 m", then "encore 1,2 km"). The camera
+  /// position is never given.
   void _checkDangerZones(GuidanceState g) {
     final route = _plan?.chosen;
     if (route == null || route.cumulated.isEmpty) return;
     final total = route.cumulated.last;
-    var inside = false;
-    for (final z in _zones) {
-      if (g.alongMeters >= z.startMeters - 100 &&
-          g.alongMeters <= z.endMeters) {
-        inside = true;
-        if (_markAlerted(_alertedZones, total - z.endMeters)) _beep();
-      }
+    final z = nextDangerZone(_zones, g.alongMeters);
+    String? text;
+    if (z != null) {
+      if (_markAlerted(_alertedZones, total - z.endMeters)) _beep();
+      final ahead = z.startMeters - g.alongMeters;
+      text = ahead > 0
+          ? '${tr('Zone de danger dans', 'Danger zone in')} ${formatDistance(ahead)}'
+          : '${tr('Zone de danger', 'Danger zone')} · ${tr('encore', 'for')} ${formatDistance(z.endMeters - g.alongMeters)}';
     }
-    if (inside != _inZone) setState(() => _inZone = inside);
+    if (text != _zoneText) setState(() => _zoneText = text);
   }
 
   /// Records an alert at [toDestination] meters from the destination.
@@ -876,10 +933,7 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _beep() {
-    _beepPlayer.stop();
-    _beepPlayer.play(AssetSource('sounds/beep.wav')).catchError((_) {
-      SystemSound.play(SystemSoundType.alert);
-    });
+    _alertSound.play(onError: () => SystemSound.play(SystemSoundType.alert));
     HapticFeedback.heavyImpact();
   }
 
@@ -1383,25 +1437,26 @@ class _MapScreenState extends State<MapScreen> {
               child: _navigating ? _buildNavigationTop() : _buildSearchTop(),
             ),
             if (_alertText != null) _buildAlert(),
-            if (_navigating && _inZone && _alertText == null)
+            // Kept for the whole zone, under the red alert when both show.
+            if (_navigating && _zoneText != null)
               Positioned(
-                top: MediaQuery.of(context).padding.top + 130,
+                top: MediaQuery.of(context).padding.top + (_alertText == null ? 130 : 196),
                 left: 24,
-                right: 24,
+                right: 64, // leaves the compass visible
                 child: Material(
-                  color: const Color(0xFFFF9100),
+                  color: const Color(dangerZoneColor),
                   borderRadius: BorderRadius.circular(12),
                   child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Row(
                       children: [
-                        const Icon(Icons.warning_amber_rounded, color: Colors.black),
+                        const Icon(Icons.warning_amber_rounded, color: Colors.white),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            tr('Zone de danger', 'Danger zone'),
+                            _zoneText!,
                             style: const TextStyle(
-                              color: Colors.black,
+                              color: Colors.white,
                               fontSize: 16,
                               fontWeight: FontWeight.w600,
                             ),
@@ -1985,11 +2040,7 @@ class _MapScreenState extends State<MapScreen> {
               selected: {_mode},
               onSelectionChanged: _loading
                   ? null
-                  : (v) {
-                      setState(() => _mode = v.first);
-                      _settings.setRouteMode(v.first.name);
-                      _computeRoute();
-                    },
+                  : (v) => _switchMode(v.first),
             ),
           ),
           const SizedBox(height: 8),
@@ -2056,6 +2107,33 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
+  /// "Sans autoroute" only changes the current mode; tolls and ferries
+  /// change all three. Every mode is then recomputed.
+  void _setAvoid(RouteAvoid a) {
+    setState(() {
+      _avoids = {
+        for (final m in RouteMode.values)
+          m: m == _mode
+              ? a
+              : (_avoids[m] ?? const RouteAvoid()).copyWith(tolls: a.tolls, ferries: a.ferries),
+      };
+    });
+    _computeRoute();
+  }
+
+  /// Mode buttons before departure: the plan is already there (computed
+  /// with the other two), otherwise it is computed now.
+  void _switchMode(RouteMode mode) {
+    setState(() => _mode = mode);
+    _settings.setRouteMode(mode.name);
+    final ready = _plans[mode];
+    if (ready != null) {
+      _applyPlan(ready, fit: true);
+    } else {
+      _computeRoute();
+    }
+  }
+
   /// Per-trip ticks: no tolls, no motorways, no ferries (e.g. the Royan bac).
   Widget _buildAvoidOptions() {
     Widget chip(String label, bool on, RouteAvoid Function(bool) next) => FilterChip(
@@ -2065,8 +2143,7 @@ class _MapScreenState extends State<MapScreen> {
           onSelected: _loading
               ? null
               : (v) {
-                  setState(() => _avoid = next(v));
-                  _computeRoute();
+                  _setAvoid(next(v));
                 },
         );
     return Wrap(

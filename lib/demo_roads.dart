@@ -260,21 +260,26 @@ class DemoRoads {
     return out.reversed.toList();
   }
 
-  /// Up to three different routes for the trip. The set and each route's
-  /// time do not depend on [mode]: the mode only decides which one is
-  /// preselected (see Demo.plan), so the same trip shows the same times.
+  /// Up to three different routes for the trip in [mode]. A route's time
+  /// does not depend on the mode (same streets, same time); the mode decides
+  /// which streets are sought: Rapide the quickest, Normal main roads on a
+  /// short line, Chill small streets.
   List<RouteResult> routes(LatLon a, LatLon b, RouteMode mode, RouteAvoid avoid) {
     List<double> w(List<double> base) => [
           avoid.motorways ? 50.0 : base[0],
           ...base.skip(1),
         ];
-    final quickest = w([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
-    final calm = w([3.0, 2.5, 1.6, 1.1, 1.0, 1.0]);
+    // Road classes: motorway, trunk, primary, secondary, tertiary, local.
+    final weight = switch (mode) {
+      RouteMode.fast => w([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+      RouteMode.normal => w([1.3, 1.1, 1.0, 1.0, 1.15, 1.35]),
+      RouteMode.chill => w([3.0, 2.5, 1.6, 1.1, 1.0, 1.0]),
+    };
     final from = _nearest(a), to = _nearest(b);
     final used = <int>{};
     final out = <RouteResult>[];
     final seenKeys = <String>{};
-    for (final weight in [quickest, calm, quickest]) {
+    for (var k = 0; k < 4 && out.length < 3; k++) {
       final p = _path(from, to, weight, used);
       if (p == null) break;
       for (var i = 1; i < p.length; i++) {
