@@ -221,7 +221,7 @@ class DangerZoneService {
     for (final camera in cameras) {
       final c = camera.position;
       if (c.lat < s - pad || c.lat > n + pad || c.lon < w - pad || c.lon > e + pad) continue;
-      final proj = projectOnPolyline(c, route.points);
+      final proj = projectOnPolyline(c, route.points, cumulated: route.cumulated);
       if (proj.distanceToLine > camera.toleranceMeters) continue;
       // Just behind the start: already passed, not on this route.
       if (proj.alongMeters < 1 && _isBehind(c, route.points)) continue;

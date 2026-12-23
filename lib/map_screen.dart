@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
@@ -14,6 +15,7 @@ import 'geo.dart';
 import 'i18n.dart';
 import 'map_overlays.dart';
 import 'navigation.dart';
+import 'route_line.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
@@ -125,6 +127,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   // following the car until "Recentrer" is tapped.
   bool _following = true;
   GuidanceState? _guidance;
+  /// Route that [_guidance] was measured on, and how much of it is behind
+  /// the car (no longer drawn).
+  RouteResult? _guidedRoute;
+  double _drivenMeters = 0;
+  RouteLineCut? _drawnCut;
+  bool _redrawAll = false;
+  bool _linesDirty = false;
+  bool _drawingLines = false;
   Timer? _rerouteTimer;
   int _offRouteCount = 0;
   bool _rerouting = false;
@@ -446,27 +456,20 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         lineJoin: 'round',
       ),
     );
+    // The route itself: 'route' right in front of the car, 'route-far' beyond
+    // (see [RouteLineCut]). Both casings go under both lines, so the joint
+    // does not show.
     await map.addGeoJsonSource('route', _lineGeoJson(null));
-    await map.addLineLayer(
-      'route',
-      'route-casing',
-      const LineLayerProperties(
-        lineColor: '#0B57D0',
-        lineWidth: 10,
-        lineCap: 'round',
-        lineJoin: 'round',
-      ),
-    );
-    await map.addLineLayer(
-      'route',
-      'route-layer',
-      const LineLayerProperties(
-        lineColor: '#33CCFF',
-        lineWidth: 6,
-        lineCap: 'round',
-        lineJoin: 'round',
-      ),
-    );
+    await map.addGeoJsonSource('route-far', _lineGeoJson(null));
+    for (final (suffix, color, width) in [('casing', '#0B57D0', 10.0), ('layer', '#33CCFF', 6.0)]) {
+      for (final source in ['route-far', 'route']) {
+        await map.addLineLayer(
+          source,
+          '$source-$suffix',
+          LineLayerProperties(lineColor: color, lineWidth: width, lineCap: 'round', lineJoin: 'round'),
+        );
+      }
+    }
     // Slowed-down stretches of the route, drawn over it in red.
     await map.addGeoJsonSource('route-traffic', _linesOf(const []));
     await map.addLineLayer(
@@ -509,26 +512,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     await _drawRoute();
   }
 
-  /// The jammed parts of [r] (TomTom traffic sections with a delay).
-  static List<List<LatLon>> _jamStretches(RouteResult? r) {
-    if (r == null) return const [];
-    final out = <List<LatLon>>[];
-    for (final t in r.traffic) {
-      final end = t.endMeters;
-      if (end == null || end <= t.startMeters || t.delaySeconds < 30) continue;
-      final part = <LatLon>[];
-      for (var i = 0; i < r.points.length; i++) {
-        if (r.cumulated[i] >= t.startMeters && r.cumulated[i] <= end) part.add(r.points[i]);
-      }
-      if (part.length >= 2) out.add(part);
-    }
-    return out;
-  }
+  /// The jammed parts of [r] (TomTom traffic sections with a delay), in
+  /// meters along the route.
+  static List<(double, double)> _jamStretches(RouteResult r) => [
+        for (final t in r.traffic)
+          if (t.endMeters case final end? when end > t.startMeters && t.delaySeconds >= 30) (t.startMeters, end),
+      ];
 
   Map<String, dynamic> _linesOf(List<List<LatLon>> lines) => {
     'type': 'FeatureCollection',
     'features': [
       for (final l in lines)
+        if (l.length >= 2)
         {
           'type': 'Feature',
           'properties': <String, dynamic>{},
@@ -566,27 +561,84 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     ],
   };
 
-  Future<void> _drawRoute() async {
-    final map = _map;
-    if (map == null || !_styleReady) return;
-    final plan = _plan;
-    // Before departure, the other choices are drawn in grey under the route.
-    final others = plan == null || _navigating
-        ? const <RouteResult>[]
-        : plan.options.where((r) => !identical(r, plan.chosen)).toList();
-    await map.setLayerVisibility(MapOverlays.dangerLayer, _dangerAreasVisible);
-    await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
-    await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
-    await map.setGeoJsonSource('route-traffic', _linesOf(_jamStretches(plan?.chosen)));
-    await map.setGeoJsonSource('route-danger', _linesOf(_dangerStretches(plan?.chosen)));
+  /// Redraws the whole route (new route, zones, or map style).
+  Future<void> _drawRoute() {
+    _redrawAll = true;
+    return _drawLines();
   }
 
-  List<List<LatLon>> _dangerStretches(RouteResult? r) => r == null
-      ? const []
-      : [
-          for (final z in _zones)
-            if (sliceLine(r.points, r.cumulated, z.startMeters, z.endMeters) case final l when l.length >= 2) l,
-        ];
+  /// Sends the lines to the map, one update at a time: a slow one must not
+  /// finish after a newer one and bring back the road already driven.
+  Future<void> _drawLines() async {
+    _linesDirty = true;
+    if (_drawingLines) return;
+    _drawingLines = true;
+    try {
+      while (_linesDirty && mounted) {
+        _linesDirty = false;
+        final map = _map;
+        if (map == null || !_styleReady) return;
+        final all = _redrawAll;
+        _redrawAll = false;
+        try {
+          await _sendLines(map, all: all);
+        } catch (e) {
+          // The map was rebuilt meanwhile (day/night): its new style redraws all.
+          debugPrint('Route line: $e');
+          if (all) _redrawAll = true;
+        }
+      }
+    } finally {
+      _drawingLines = false;
+    }
+  }
+
+  Future<void> _sendLines(MapLibreMapController map, {required bool all}) async {
+    final plan = _plan;
+    final r = plan?.chosen;
+    if (all) {
+      // Before departure, the other choices are drawn in grey under the route.
+      final others = plan == null || _navigating
+          ? const <RouteResult>[]
+          : plan.options.where((o) => !identical(o, r)).toList();
+      await map.setLayerVisibility(MapOverlays.dangerLayer, _dangerAreasVisible);
+      await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
+    }
+    if (r == null || r.points.length < 2) {
+      if (!all) return;
+      for (final id in ['route', 'route-far', 'route-traffic', 'route-danger']) {
+        await map.setGeoJsonSource(id, _linesOf(const []));
+      }
+      return;
+    }
+    final before = all ? null : _drawnCut;
+    var from = 0.0;
+    if (_navigating && identical(r, _guidedRoute)) {
+      from = _drivenMeters;
+    } else if (_navigating && _position != null) {
+      // Route just received: the car has moved on since it was asked for.
+      final g = GuidanceState.compute(_position!, r, lastAlong: 0);
+      if (g.distanceToRoute <= Config.offRouteMeters) from = g.alongMeters;
+    }
+    if (before != null && before.from == from) return;
+    final cut = RouteLineCut.at(from, before);
+    // The near part first: it overlaps the old far part for a moment, so the
+    // line never shows a hole.
+    await map.setGeoJsonSource('route', _linesOf([cut.near(r.points, r.cumulated)]));
+    if (before == null || before.split != cut.split) {
+      await map.setGeoJsonSource('route-far', _linesOf([cut.far(r.points, r.cumulated)]));
+    }
+    for (final (id, stretches) in [
+      ('route-traffic', _jamStretches(r)),
+      ('route-danger', [for (final z in _zones) (z.startMeters, z.endMeters)]),
+    ]) {
+      final ahead = stretchesAhead(stretches, from);
+      if (before != null && listEquals(ahead, stretchesAhead(stretches, before.from))) continue;
+      await map.setGeoJsonSource(
+          id, _linesOf([for (final (start, end) in ahead) sliceLine(r.points, r.cumulated, start, end)]));
+    }
+    _drawnCut = cut;
+  }
 
   Future<void> _fitRoute(RouteResult r) async {
     var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0;
@@ -842,6 +894,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     setState(() {
       _navigating = false;
       _guidance = null;
+      _guidedRoute = null;
       _alertText = null;
       _zoneText = null;
       _proposal = null;
@@ -1018,8 +1071,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final pos = _position;
     final route = _plan?.chosen;
     if (pos == null || route == null) return;
-    final g = GuidanceState.compute(pos, route);
+    final last = identical(route, _guidedRoute) ? _guidance : null;
+    final g = GuidanceState.compute(pos, route, lastAlong: last?.alongMeters ?? 0);
     setState(() => _guidance = g);
+    if (g.distanceToRoute <= Config.offRouteMeters) {
+      // The iPhone's arrow glides from the previous fix to this one: the line
+      // starts at the previous one, under the arrow, not ahead of it.
+      _drivenMeters = Demo.enabled ? g.alongMeters : math.min(last?.alongMeters ?? g.alongMeters, g.alongMeters);
+    } else if (last == null) {
+      _drivenMeters = 0;
+    }
+    _guidedRoute = route;
+    _drawLines();
 
     if (g.remainingMeters < 30) {
       _beep();
@@ -1291,7 +1354,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (_tollAlerted.contains(s.index)) continue;
       // Skip exits already behind us on the current route.
       if (route != null && g != null &&
-          projectOnPolyline(s.position, route.points).alongMeters < g.alongMeters) {
+          projectOnPolyline(s.position, route.points, cumulated: route.cumulated).alongMeters < g.alongMeters) {
         continue;
       }
       if (distanceMeters(pos, s.position) < 1500) {
