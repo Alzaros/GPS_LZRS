@@ -41,7 +41,13 @@ class Projection {
   const Projection(this.distanceToLine, this.alongMeters, this.segmentIndex);
 }
 
-Projection projectOnPolyline(LatLon p, List<LatLon> line) {
+/// With [cumulated] (from [cumulativeDistances]), the distance travelled is
+/// measured on it. Without, it is measured at the latitude of [p], which
+/// drifts by hundreds of meters on long routes.
+/// Only the part between [from] and [to] meters is searched (needs
+/// [cumulated]); the distance is infinite when that part is empty.
+Projection projectOnPolyline(LatLon p, List<LatLon> line,
+    {List<double>? cumulated, double from = 0, double to = double.infinity}) {
   if (line.length < 2) {
     return Projection(line.isEmpty ? double.infinity : distanceMeters(p, line.first), 0, 0);
   }
@@ -53,9 +59,13 @@ Projection projectOnPolyline(LatLon p, List<LatLon> line) {
   var best = double.infinity;
   var bestAlong = 0.0;
   var bestIdx = 0;
-  var cumulated = 0.0;
+  var travelled = 0.0;
   final px = x(p), py = y(p);
   for (var i = 0; i < line.length - 1; i++) {
+    if (cumulated != null) {
+      if (cumulated[i + 1] < from) continue;
+      if (cumulated[i] > to) break;
+    }
     final ax = x(line[i]), ay = y(line[i]);
     final bx = x(line[i + 1]), by = y(line[i + 1]);
     final dx = bx - ax, dy = by - ay;
@@ -64,13 +74,13 @@ Projection projectOnPolyline(LatLon p, List<LatLon> line) {
     t = t.clamp(0.0, 1.0);
     final cx = ax + t * dx, cy = ay + t * dy;
     final d = math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
-    final segLen = math.sqrt(len2);
+    final segLen = cumulated == null ? math.sqrt(len2) : cumulated[i + 1] - cumulated[i];
     if (d < best) {
       best = d;
-      bestAlong = cumulated + t * segLen;
+      bestAlong = (cumulated == null ? travelled : cumulated[i]) + t * segLen;
       bestIdx = i;
     }
-    cumulated += segLen;
+    travelled += segLen;
   }
   return Projection(best, bestAlong, bestIdx);
 }
