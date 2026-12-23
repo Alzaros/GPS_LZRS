@@ -46,7 +46,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 ## Setup
 
 1. Create a free TomTom key at developer.tomtom.com.
-2. Add it as the `TOMTOMSECRET` repository secret (Settings > Secrets and variables > Actions).
+2. Paste it in the app: Settings > TomTom key. It is asked once and stays on the phone. Never compile a key into a published build: anyone can read it from the `.ipa`.
 3. Routing graph (once, then to refresh the road data): Actions > "Routing tiles (Nouvelle-Aquitaine)" > Run workflow. It builds the Valhalla graph on a Linux runner (about 30 to 60 minutes) and publishes `valhalla_tiles.tar.gz` on the `routing-tiles` release. See `tool/build_routing_tiles.sh`.
 4. Builds are manual: Actions > "iOS build" > Run workflow. Analysis and tests run first on Linux (Flutter version pinned in the workflow), then it builds an unsigned `GPS_LZRS.ipa` on a macOS runner, adds the routing graph from the `routing-tiles` release (if any) to the app, and publishes it in **Releases**. Requires iOS 16.4 or later.
 
@@ -64,4 +64,4 @@ flutter test --dart-define=TOMTOM_KEY=test
 flutter run --dart-define=TOMTOM_KEY=<your key>
 ```
 
-Data: © OpenStreetMap contributors, Overture Maps Foundation, © TomTom.
+Data: © OpenStreetMap contributors and Overture Maps Foundation (ODbL), APRR and AREA tariffs and the Ministère de l'Intérieur camera list from data.gouv.fr (Licence Ouverte 2.0), ASF tariffs published by VINCI Autoroutes, live traffic © TomTom.

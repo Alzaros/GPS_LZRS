@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'config.dart';
 import 'i18n.dart';
 import 'map_screen.dart';
 import 'services/favorites.dart';
@@ -16,7 +17,9 @@ Future<void> main() async {
       styleUrl: './maplibre/maplibre-gl.css',
     );
   }
-  L10n.apply(await SettingsStore().language());
+  final settings = SettingsStore();
+  L10n.apply(await settings.language());
+  Config.tomtomKey = await settings.tomtomKey(Config.buildKey);
   runApp(const GpsPersoApp());
 }
 

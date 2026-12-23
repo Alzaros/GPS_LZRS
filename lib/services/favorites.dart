@@ -91,6 +91,15 @@ class SettingsStore {
   Future<String> language() async => (await _p).getString('language') ?? 'auto';
   Future<void> setLanguage(String v) async => (await _p).setString('language', v);
 
+  /// The user's own TomTom key, or [fallback] when none was typed.
+  Future<String> tomtomKey(String fallback) async {
+    final saved = (await _p).getString('tomtom_key') ?? '';
+    return saved.isEmpty ? fallback : saved;
+  }
+
+  Future<void> setTomtomKey(String v) async =>
+      v.isEmpty ? (await _p).remove('tomtom_key') : (await _p).setString('tomtom_key', v);
+
   Future<bool> trafficLayer() async => (await _p).getBool('traffic_layer') ?? true;
   Future<void> setTrafficLayer(bool v) async => (await _p).setBool('traffic_layer', v);
   Future<bool> dangerLayer() async => (await _p).getBool('danger_layer') ?? true;

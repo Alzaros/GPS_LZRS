@@ -3,10 +3,14 @@ import 'sun.dart';
 
 /// Global app settings.
 ///
-/// The TomTom key is never written in the code: it is injected at build
-/// time with `--dart-define=TOMTOM_KEY=...` (GitHub secret).
+/// The TomTom key is neither in the code nor in the published app: each user
+/// types their own in the settings, and it stays on the phone.
 class Config {
-  static const tomtomKey = String.fromEnvironment('TOMTOM_KEY');
+  /// Loaded from [SettingsStore] at startup. `--dart-define=TOMTOM_KEY=...`
+  /// is for tests and local runs only: a key compiled into an .ipa can be
+  /// read by anyone who downloads it.
+  static String tomtomKey = buildKey;
+  static const buildKey = String.fromEnvironment('TOMTOM_KEY');
 
   /// OpenFreeMap base styles (OpenStreetMap data, free, no key).
   static const styleDay = 'https://tiles.openfreemap.org/styles/liberty';
@@ -25,7 +29,7 @@ class Config {
   /// TomTom live incidents (jams, closed roads) as vector tiles, drawn by
   /// lib/map_overlays.dart. Counted in the 200,000 free vector tiles a
   /// month, not in the small Incident Details quota.
-  static const incidentTiles =
+  static String get incidentTiles =>
       'https://api.tomtom.com/traffic/map/4/tile/incidents/{z}/{x}/{y}.pbf?key=$tomtomKey';
 
   /// Automatic night mode: dark between sunset and sunrise at [at] (the GPS
