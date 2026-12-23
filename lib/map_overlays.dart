@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import 'config.dart';
@@ -16,7 +18,28 @@ class MapOverlays {
   static const _incidentLayers = ['Traffic incidents flow', 'Traffic incident flow'];
 
   static List<String> _incidentIds(int i) =>
-      ['incident-jam-$i', 'incident-closed-casing-$i', 'incident-closed-$i'];
+      ['incident-jam-$i', 'incident-closed-casing-$i', 'incident-closed-$i', 'incident-closed-short-$i', 'incident-closed-cross-$i'];
+
+  static const _crossImage = 'closed-cross';
+
+  /// Black cross edged in white, drawn here to need no image file.
+  static Future<void> _addCrossImage(MapLibreMapController map) async {
+    const size = 48.0;
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    for (final (color, width) in const [(ui.Color(0xFFFFFFFF), 16.0), (ui.Color(0xFF000000), 9.0)]) {
+      final paint = ui.Paint()
+        ..color = color
+        ..strokeWidth = width
+        ..strokeCap = ui.StrokeCap.round;
+      canvas.drawLine(const ui.Offset(10, 10), const ui.Offset(size - 10, size - 10), paint);
+      canvas.drawLine(const ui.Offset(size - 10, 10), const ui.Offset(10, size - 10), paint);
+    }
+    final image = await recorder.endRecording().toImage(size.toInt(), size.toInt());
+    final png = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    await map.addImage(_crossImage, png!.buffer.asUint8List(), false, 2); // 24 points wide
+  }
 
   static const Map<String, dynamic> _empty = {'type': 'FeatureCollection', 'features': <dynamic>[]};
 
@@ -60,6 +83,7 @@ class MapOverlays {
   // --------------------------------------------------- jams, closed roads
 
   static Future<void> addTraffic(MapLibreMapController map, {required bool night}) async {
+    await _addCrossImage(map);
     await map.addSource(
       'traffic',
       RasterSourceProperties(
@@ -80,6 +104,7 @@ class MapOverlays {
 
   /// Web preview: same drawing, simulated incidents.
   static Future<void> addDemoTraffic(MapLibreMapController map, Map<String, dynamic> incidents) async {
+    await _addCrossImage(map);
     await map.addGeoJsonSource('incidents', incidents);
     await _addIncidentLayers(map, 'incidents', 0);
   }
@@ -103,7 +128,7 @@ class MapOverlays {
 
   static Future<void> _addIncidentLayers(MapLibreMapController map, String source, int i,
       {String? sourceLayer}) async {
-    final [jam, casing, closed] = _incidentIds(i);
+    final [jam, casing, closed, shortCross, cross] = _incidentIds(i);
     List<dynamic> width(double far, double near) => [
           'interpolate', ['linear'], ['zoom'], 8, far, 16, near,
         ];
@@ -126,11 +151,12 @@ class MapOverlays {
       filter: ['all', _hasCategory(6), ['!', _hasCategory(8)]],
       enableInteraction: false,
     );
-    // Closed: red and white barrier stripes, unlike any jam colour.
+    // Closed: a black line crossed out all along, edged in white for the
+    // dark map.
     await map.addLineLayer(
       source,
       casing,
-      LineLayerProperties(lineColor: '#B71C1C', lineWidth: width(4, 10), lineJoin: 'round'),
+      LineLayerProperties(lineColor: '#FFFFFF', lineWidth: width(4, 9), lineCap: 'round', lineJoin: 'round'),
       sourceLayer: sourceLayer,
       filter: _hasCategory(8),
       enableInteraction: false,
@@ -138,14 +164,29 @@ class MapOverlays {
     await map.addLineLayer(
       source,
       closed,
-      LineLayerProperties(
-        lineColor: '#FFFFFF',
-        lineWidth: width(2.5, 7),
-        lineDasharray: const [0.8, 2.2],
-      ),
+      LineLayerProperties(lineColor: '#000000', lineWidth: width(2.5, 6), lineCap: 'round', lineJoin: 'round'),
       sourceLayer: sourceLayer,
       filter: _hasCategory(8),
       enableInteraction: false,
     );
+    // Crosses along the line, and one at the start of each piece for those
+    // too short to hold one. Collisions keep them apart: the layer added last
+    // (along the line) goes first.
+    for (final (id, placement) in [(shortCross, 'point'), (cross, 'line')]) {
+      await map.addSymbolLayer(
+        source,
+        id,
+        SymbolLayerProperties(
+          iconImage: _crossImage,
+          iconSize: const ['interpolate', ['linear'], ['zoom'], 8, 0.5, 16, 0.9],
+          iconPadding: 5,
+          symbolPlacement: placement,
+          symbolSpacing: 60,
+        ),
+        sourceLayer: sourceLayer,
+        filter: _hasCategory(8),
+        enableInteraction: false,
+      );
+    }
   }
 }
