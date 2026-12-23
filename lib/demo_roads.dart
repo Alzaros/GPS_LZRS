@@ -109,6 +109,34 @@ class DemoRoads {
         ],
       };
 
+  /// Invented jams and closed streets with TomTom's incident tags
+  /// (category 6 jam, 8 road closed), to see them without a trip.
+  Map<String, dynamic> incidentsGeoJson() {
+    const incidents = {
+      'Boulevard du Président Wilson': (6, 2),
+      'Cours Victor Hugo': (6, 1),
+      'Quai des Chartrons': (6, 3),
+      "Cours d'Albret": (8, 4),
+    };
+    return {
+      'type': 'FeatureCollection',
+      'features': [
+        for (final r in roads)
+          if (incidents[r.$3] case (final category, final magnitude))
+            {
+              'type': 'Feature',
+              'properties': {'icon_category_0': category, 'magnitude': magnitude},
+              'geometry': {
+                'type': 'LineString',
+                'coordinates': [
+                  for (final p in r.$4) [p.lon, p.lat],
+                ],
+              },
+            },
+      ],
+    };
+  }
+
   Map<String, dynamic> waterGeoJson() => {
         'type': 'FeatureCollection',
         'features': [

@@ -27,15 +27,27 @@ class DangerZone {
 class Camera {
   final LatLon position;
   final double toleranceMeters;
-  const Camera(this.position, [this.toleranceMeters = DangerZoneService.baseTolerance]);
+
+  /// Legal zone length when the road is only known from the camera list.
+  final double zoneMeters;
+  const Camera(this.position,
+      [this.toleranceMeters = DangerZoneService.baseTolerance, this.zoneMeters = 2000]);
+}
+
+/// A danger zone on the map when there is no route to draw it along: a disc
+/// as wide as the legal zone, with the camera anywhere inside.
+class DangerArea {
+  final LatLon center;
+  final double radiusMeters;
+  const DangerArea(this.center, this.radiusMeters);
 }
 
 /// Loads the official fixed speed camera list (Ministère de l'Intérieur,
 /// data.gouv.fr, Licence Ouverte) and turns it into danger zones on a route.
 class DangerZoneService {
   static const _datasetApi = 'https://www.data.gouv.fr/api/1/datasets/liste-des-radars-fixes-en-france/';
-  static const _cacheKey = 'radar_points_v2';
-  static const _cacheDateKey = 'radar_points_date_v2';
+  static const _cacheKey = 'radar_points_v3';
+  static const _cacheDateKey = 'radar_points_date_v3';
 
   /// Distance between a precisely placed camera and the route line that
   /// still counts as "on the route": camera on the other carriageway,
@@ -53,8 +65,12 @@ class DangerZoneService {
   DangerZoneService([http.Client? client]) : _client = client ?? http.Client();
 
   List<Camera>? _points;
+  Future<List<Camera>>? _pending;
 
-  Future<List<Camera>> _load() async {
+  /// The map and a route may ask at the same time: one download for both.
+  Future<List<Camera>> _load() => _pending ??= _loadOnce().whenComplete(() => _pending = null);
+
+  Future<List<Camera>> _loadOnce() async {
     if (_points != null) return _points!;
     final prefs = await SharedPreferences.getInstance();
     final cached = prefs.getString(_cacheKey);
@@ -124,6 +140,8 @@ class DangerZoneService {
     final latIdx = header.indexWhere((h) => h.contains('lat'));
     final lonIdx = header.indexWhere((h) => h.contains('lon') || h.contains('lng'));
     if (latIdx < 0 || lonIdx < 0) return const [];
+    final limitIdx = header.indexWhere((h) => h.startsWith('vma'));
+    final typeIdx = header.indexWhere((h) => h.startsWith('type'));
     double? num(String s) => double.tryParse(s.replaceAll(',', '.'));
     final out = <Camera>[];
     for (final l in lines.skip(1)) {
@@ -132,18 +150,52 @@ class DangerZoneService {
       final lat = num(c[latIdx]), lon = num(c[lonIdx]);
       if (lat == null || lon == null || lat.abs() > 90 || lon.abs() > 180) continue;
       final decimals = math.min(_decimals(c[latIdx]), _decimals(c[lonIdx]));
-      out.add(Camera(LatLon(lat, lon), toleranceFor(decimals)));
+      out.add(Camera(LatLon(lat, lon), toleranceFor(decimals),
+          zoneMetersFor(limitIdx < 0 || limitIdx >= c.length ? null : num(c[limitIdx]),
+              typeIdx < 0 || typeIdx >= c.length ? '' : c[typeIdx])));
     }
     return out;
   }
 
+  /// Zone length from the list's speed limit. Red-light cameras (ETFR) have
+  /// none and stand in town; any other unknown gets the longer zone.
+  static double zoneMetersFor(double? limit, String type) {
+    if (limit == null) return type == 'ETFR' ? 300 : 2000;
+    if (limit >= 110) return 4000;
+    return limit <= 50 ? 300 : 2000;
+  }
+
+  /// Danger areas of the whole country, for the map without a trip.
+  Future<List<DangerArea>> areas() async => areasFrom(await _load());
+
+  /// The disc is moved off the camera by a stable pseudo-random distance, in
+  /// a random direction: the centre says nothing about the exact place.
+  static List<DangerArea> areasFrom(List<Camera> cameras) => [
+        for (final c in cameras)
+          () {
+            final p = c.position;
+            final radius = c.zoneMeters / 2;
+            final random = math.Random(((p.lat * 1e5).round() * 31) ^ (p.lon * 1e5).round());
+            final away = radius * 0.95 * math.sqrt(random.nextDouble());
+            final angle = random.nextDouble() * 2 * math.pi;
+            return DangerArea(
+              LatLon(
+                p.lat + away * math.cos(angle) / 111195,
+                p.lon + away * math.sin(angle) / (111195 * math.cos(p.lat * math.pi / 180)),
+              ),
+              radius,
+            );
+          }(),
+      ];
+
   static String _encode(List<Camera> pts) =>
-      jsonEncode([for (final p in pts) [p.position.lat, p.position.lon, p.toleranceMeters]]);
+      jsonEncode([for (final p in pts) [p.position.lat, p.position.lon, p.toleranceMeters, p.zoneMeters]]);
   static List<Camera> _decode(String s) => [
         for (final e in jsonDecode(s) as List)
           Camera(
             LatLon(((e as List)[0] as num).toDouble(), (e[1] as num).toDouble()),
             e.length > 2 ? (e[2] as num).toDouble() : baseTolerance,
+            e.length > 3 ? (e[3] as num).toDouble() : 2000,
           ),
       ];
 

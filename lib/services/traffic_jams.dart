@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:http/http.dart' as http;
 
@@ -45,6 +46,22 @@ class TrafficJamsService {
   Future<List<Jam>> around(List<LatLon> route) async {
     if (Config.tomtomKey.isEmpty || route.isEmpty) return const [];
     return _around(route, 4);
+  }
+
+  /// Why the map's traffic tiles would not show, or null when they answer.
+  /// The map itself drops refused tiles silently. Throws without network.
+  Future<int?> tileRefusal(LatLon at) async {
+    const zoom = 12;
+    final n = 1 << zoom;
+    final lat = at.lat * math.pi / 180;
+    final x = ((at.lon + 180) / 360 * n).floor();
+    final y = ((1 - math.log(math.tan(lat) + 1 / math.cos(lat)) / math.pi) / 2 * n).floor();
+    for (final template in [Config.trafficTiles(false), Config.incidentTiles]) {
+      final url = template.replaceAll('{z}', '$zoom').replaceAll('{x}', '$x').replaceAll('{y}', '$y');
+      final res = await _client.get(Uri.parse(url)).timeout(Config.httpTimeout);
+      if (res.statusCode >= 400) return res.statusCode;
+    }
+    return null;
   }
 
   Future<List<Jam>> _around(List<LatLon> route, int maxParts) async {

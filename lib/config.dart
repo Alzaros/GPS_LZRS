@@ -22,6 +22,12 @@ class Config {
       'https://api.tomtom.com/traffic/map/4/tile/flow/relative-delay/{z}/{x}/{y}.png'
       '?key=$tomtomKey&tileSize=256&thickness=8';
 
+  /// TomTom live incidents (jams, closed roads) as vector tiles, drawn by
+  /// lib/map_overlays.dart. Counted in the 200,000 free vector tiles a
+  /// month, not in the small Incident Details quota.
+  static const incidentTiles =
+      'https://api.tomtom.com/traffic/map/4/tile/incidents/{z}/{x}/{y}.pbf?key=$tomtomKey';
+
   /// Automatic night mode: dark between sunset and sunrise at [at] (the GPS
   /// position, or western France until the first fix).
   static bool isNight(DateTime now, [LatLon? at]) =>

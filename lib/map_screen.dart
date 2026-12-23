@@ -12,6 +12,7 @@ import 'demo.dart';
 import 'demo_roads.dart';
 import 'geo.dart';
 import 'i18n.dart';
+import 'map_overlays.dart';
 import 'navigation.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
@@ -82,6 +83,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   RouteMode _mode = RouteMode.normal;
   int _detourMinutes = Config.defaultDetourMinutes;
   bool _trafficLayer = true;
+  bool _dangerLayer = true;
+
+  /// HTTP code when TomTom refuses the traffic tiles of the map.
+  int? _trafficRefusal;
 
   // Search and favourites
   List<Place> _results = [];
@@ -189,6 +194,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final mode = RouteMode.fromName(await _settings.routeMode());
     final detour = await _settings.detourMinutes(Config.defaultDetourMinutes);
     final traffic = await _settings.trafficLayer();
+    final danger = await _settings.dangerLayer();
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final recent = await _recentStore.load();
@@ -197,6 +203,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _mode = mode;
       _detourMinutes = detour;
       _trafficLayer = traffic;
+      _dangerLayer = danger;
       _themeMode = themeMode;
       _favorites = favs;
       _recent = recent;
@@ -358,25 +365,43 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       // No traffic tiles in the preview (no key, no network): the Bordeaux
       // streets shipped with the page instead.
       await _addDemoStreets(map);
+      await MapOverlays.addDangerAreas(map, night: _night);
+      await MapOverlays.addDemoTraffic(map, DemoRoads.loaded?.incidentsGeoJson() ?? const {'type': 'FeatureCollection', 'features': []});
+      await MapOverlays.setTrafficVisible(map, _trafficLayer, demo: true);
       await _addRouteLayers(map);
+      _loadDangerAreas(map);
       return;
     }
-    await map.addSource(
-      'traffic',
-      RasterSourceProperties(
-        tiles: [Config.trafficTiles(_night)],
-        tileSize: 256,
-        attribution: '© TomTom',
-      ),
-    );
-    await map.addRasterLayer(
-      'traffic',
-      'traffic-layer',
-      const RasterLayerProperties(rasterOpacity: 0.85),
-    );
-    await map.setLayerVisibility('traffic-layer', _trafficLayer);
+    await MapOverlays.addDangerAreas(map, night: _night);
+    await MapOverlays.addTraffic(map, night: _night);
+    await MapOverlays.setTrafficVisible(map, _trafficLayer);
 
     await _addRouteLayers(map);
+    _loadDangerAreas(map);
+    _checkTraffic();
+  }
+
+  /// Danger zones around, without a trip (camera list may download once).
+  Future<void> _loadDangerAreas(MapLibreMapController map) async {
+    final areas = Demo.enabled ? DangerZoneService.areasFrom(Demo.cameras) : await _dangerZones.areas();
+    // The map may have been rebuilt meanwhile (day/night switch).
+    if (!mounted || !identical(map, _map) || !_styleReady) return;
+    await MapOverlays.setDangerAreas(map, areas);
+  }
+
+  /// Hidden once a route is shown: it has its own zones, and two different
+  /// shapes for one camera would narrow down where it is.
+  bool get _dangerAreasVisible => _dangerLayer && _plan == null;
+
+  /// Says so when TomTom refuses the map's traffic, instead of an empty map.
+  Future<void> _checkTraffic() async {
+    if (Demo.enabled || !_trafficLayer) return;
+    try {
+      final code = await _jams.tileRefusal(_position ?? Config.defaultPosition);
+      if (mounted) setState(() => _trafficRefusal = code);
+    } catch (_) {
+      // no connection: nothing to report about TomTom
+    }
   }
 
   Future<void> _addDemoStreets(MapLibreMapController map) async {
@@ -461,7 +486,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       'route-danger-layer',
       const LineLayerProperties(
         lineColor: '#8E24AA',
-        lineWidth: 7,
+        lineWidth: 14, // wider than the jam above it, so both stay visible
         lineCap: 'round',
         lineJoin: 'round',
       ),
@@ -549,6 +574,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final others = plan == null || _navigating
         ? const <RouteResult>[]
         : plan.options.where((r) => !identical(r, plan.chosen)).toList();
+    await map.setLayerVisibility(MapOverlays.dangerLayer, _dangerAreasVisible);
     await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     await map.setGeoJsonSource('route', _lineGeoJson(plan?.chosen));
     await map.setGeoJsonSource('route-traffic', _linesOf(_jamStretches(plan?.chosen)));
@@ -1488,13 +1514,27 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: Text(tr('Trafic en temps réel sur la carte', 'Live traffic on the map')),
+                  title: Text(tr('Bouchons et routes barrées sur la carte', 'Jams and closed roads on the map')),
                   value: _trafficLayer,
                   onChanged: (v) {
                     update(() => _trafficLayer = v);
                     _settings.setTrafficLayer(v);
+                    final map = _map;
+                    if (_styleReady && map != null) {
+                      MapOverlays.setTrafficVisible(map, v, demo: Demo.enabled);
+                    }
+                    if (v) _checkTraffic();
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(tr('Zones de danger sur la carte', 'Danger zones on the map')),
+                  value: _dangerLayer,
+                  onChanged: (v) {
+                    update(() => _dangerLayer = v);
+                    _settings.setDangerLayer(v);
                     if (_styleReady) {
-                      _map?.setLayerVisibility('traffic-layer', v);
+                      _map?.setLayerVisibility(MapOverlays.dangerLayer, _dangerAreasVisible);
                     }
                   },
                 ),
@@ -1690,6 +1730,17 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ],
             ),
           ),
+          if (_trafficRefusal != null && _trafficLayer && _destination == null && _results.isEmpty)
+            Card(
+              margin: const EdgeInsets.only(top: 8),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text(tr(
+                  'Bouchons et routes barrées indisponibles : TomTom refuse (erreur $_trafficRefusal).',
+                  'Jams and closed roads unavailable: TomTom refuses (error $_trafficRefusal).',
+                )),
+              ),
+            ),
           if (_searchMessage != null && _results.isEmpty)
             Card(
               margin: const EdgeInsets.only(top: 8),

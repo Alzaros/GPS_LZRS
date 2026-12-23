@@ -19,6 +19,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Leaving the route recalculates at once, in the direction the car is driving.
 - **Sound alerts**: jams, road works, closures reported on the route. The beep mixes with music (ducks it briefly) and keeps working with the screen locked or another app in front (background location + audio).
 - **Driving view**: map turns with the direction of travel and zooms out at speed (13 above 100 km/h) and in at low speed (16 under 40 km/h).
+- **Map without a trip**: jams and closed roads (red and white stripes) from TomTom, and danger zones as purple discs as wide as the legal zone, moved at random so the centre is never the camera. Jams are drawn on top of the zones. With a route on screen the discs give way to the zones of the route. Both can be switched off in settings; a message says so when TomTom refuses the tiles. Tiles count in TomTom's 200,000 free raster and 200,000 free vector tiles a month.
 - **Favourites**: a built-in "Maison" (home) shortcut plus your own; star a destination to save it, long-press a chip to delete it.
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
 - **Offline map**: download the map around a route (button on the route card), and automatic downloads on Wi-Fi around favourites (home area, and home-to-favourite boxes), refreshed every 30 days. Traffic still needs a connection.
