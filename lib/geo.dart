@@ -28,6 +28,10 @@ double distanceMeters(LatLon a, LatLon b) {
   return 2 * _earthRadius * math.asin(math.sqrt(h));
 }
 
+/// Direction from [a] to [b] in degrees (0 north, 90 east).
+double bearingDegrees(LatLon a, LatLon b) =>
+    (math.atan2((b.lon - a.lon) * math.cos(_rad(a.lat)), b.lat - a.lat) * 180 / math.pi + 360) % 360;
+
 /// Projection of a point onto a polyline: distance to the line and
 /// distance travelled from the start of the line to the projected point.
 class Projection {
@@ -95,4 +99,29 @@ String formatDuration(int seconds) {
   final m = (seconds / 60).round();
   if (m < 60) return '$m min';
   return '${m ~/ 60} h ${(m % 60).toString().padLeft(2, '0')}';
+}
+
+/// Part of [line] between [start] and [end] meters from its start, with
+/// interpolated end points ([cumulated] from [cumulativeDistances]).
+List<LatLon> sliceLine(List<LatLon> line, List<double> cumulated, double start, double end) {
+  if (line.length < 2 || end <= start) return const [];
+  LatLon at(double d) {
+    var i = 1;
+    while (i < cumulated.length - 1 && cumulated[i] < d) {
+      i++;
+    }
+    final a = line[i - 1], b = line[i];
+    final seg = cumulated[i] - cumulated[i - 1];
+    final t = seg <= 0 ? 0.0 : ((d - cumulated[i - 1]) / seg).clamp(0.0, 1.0);
+    return LatLon(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t);
+  }
+
+  final s = start.clamp(0.0, cumulated.last), e = end.clamp(0.0, cumulated.last);
+  if (e <= s) return const [];
+  return [
+    at(s),
+    for (var i = 0; i < line.length; i++)
+      if (cumulated[i] > s && cumulated[i] < e) line[i],
+    at(e),
+  ];
 }

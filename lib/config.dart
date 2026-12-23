@@ -30,8 +30,9 @@ class Config {
   /// Map centre before the first GPS fix (Niort).
   static const defaultPosition = LatLon(46.32, -0.46);
 
-  /// Default max accepted detour for small-roads mode (minutes).
-  static const defaultDetourMinutes = 10;
+  /// Default max accepted detour for small-roads mode (minutes), compared
+  /// with the fastest route, motorway included.
+  static const defaultDetourMinutes = 30;
 
   /// Distance (m) from the route beyond which we are considered off-route.
   static const offRouteMeters = 80.0;
@@ -41,4 +42,8 @@ class Config {
 
   /// Periodic recalculation while navigating, to follow traffic.
   static const rerouteEvery = Duration(minutes: 3);
+
+  /// Between two searches for another route while driving, when the current
+  /// one has no new jam (each search costs several TomTom requests).
+  static const searchEvery = Duration(minutes: 5);
 }

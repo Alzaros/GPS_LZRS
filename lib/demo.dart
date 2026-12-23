@@ -57,55 +57,44 @@ class Demo {
   ];
 
   static List<Place> search(String query, LatLon? near) {
-    String norm(String s) => s
-        .toLowerCase()
-        .replaceAll(RegExp('[éèêë]'), 'e')
-        .replaceAll(RegExp('[àâ]'), 'a')
-        .replaceAll(RegExp('[îï]'), 'i')
-        .replaceAll(RegExp('[ôö]'), 'o')
-        .replaceAll(RegExp('[ùû]'), 'u');
-    final q = norm(query.trim());
+    final q = DemoRoads.normalize(query.trim());
     final from = near ?? start;
     final hits = _places
-        .where((p) => norm('${p.name} ${p.subtitle}').contains(q))
-        .toList()
-      ..sort((a, b) => distanceMeters(from, a.position).compareTo(distanceMeters(from, b.position)));
+        .where((p) => DemoRoads.normalize('${p.name} ${p.subtitle}').contains(q))
+        .toList();
+    // Any Bordeaux street of the preview map, by name ("3 rue de la paix").
+    for (final (name, pos) in DemoRoads.loaded?.findStreets(query) ?? const <(String, LatLon)>[]) {
+      if (hits.any((h) => h.name == name)) continue;
+      hits.add(Place(name, 'Bordeaux', pos));
+    }
+    hits.sort((a, b) => distanceMeters(from, a.position).compareTo(distanceMeters(from, b.position)));
     return [
-      for (final p in hits)
+      for (final p in hits.take(10))
         Place(p.name, '${p.subtitle} · ${formatDistance(distanceMeters(from, p.position))}', p.position),
     ];
   }
-
-  static double _ecoCost(RouteResult r) => r.travelTimeSeconds + r.motorwayMeters * 0.06;
 
   /// Three plausible routes: a direct one and two that bend to each side.
   static RoutePlan plan(LatLon from, LatLon to, RouteMode mode,
       {bool alternatives = true, RouteAvoid avoid = const RouteAvoid()}) {
     final streets = DemoRoads.loaded;
     if (streets != null && streets.contains(from) && streets.contains(to)) {
-      final routes = streets.routes(from, to, mode, avoid)
-        ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+      final routes = streets.routes(from, to, mode, avoid);
       if (routes.isNotEmpty) {
-        // Same routes and times in every mode; only the preselection changes.
-        final fastest = routes.first;
-        final chosen = switch (mode) {
-          RouteMode.fast => fastest,
-          // Eco: up to 1 min slower for 1 km less motorway.
-          RouteMode.normal => routes.reduce((a, b) =>
-              _ecoCost(b) < _ecoCost(a) ? b : a),
-          // Calmest within the detour budget (2x the fastest time here).
-          RouteMode.chill => routes
-              .where((r) => r.travelTimeSeconds <= fastest.travelTimeSeconds * 2)
-              .reduce((a, b) => b.motorwayShare < a.motorwayShare ? b : a),
-        };
-        return RoutePlan(chosen, fastest,
-            alternatives ? routes.where((r) => !identical(r, chosen)).toList() : const []);
+        // Each mode has its own 3 routes; Rapide lists them quickest first,
+        // the others keep their mode's preference order.
+        if (mode == RouteMode.fast) {
+          routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
+        }
+        final chosen = routes.first;
+        final fastest = routes.reduce((a, b) => b.travelTimeSeconds < a.travelTimeSeconds ? b : a);
+        return RoutePlan(chosen, fastest, alternatives ? routes.skip(1).toList() : const []);
       }
     }
     final direct = distanceMeters(from, to);
     // Mode decides how fast and how "motorway" each variant is.
     final variants = <(double bend, double kmh, double motorway, String label)>[
-      (0.0, mode == RouteMode.chill ? 55 : 70, mode == RouteMode.chill ? 0.1 : 0.5, 'A'),
+      (0.0, mode == RouteMode.chill && avoid.motorways ? 55 : 70, 0.5, 'A'), // Chill: the motorway mix
       (0.18, mode == RouteMode.fast ? 62 : 58, 0.2, 'B'),
       (-0.12, 50, 0.0, 'C'),
     ];
@@ -114,7 +103,7 @@ class Demo {
         _route(from, to, bend: v.$1, kmh: v.$2, motorwayShare: direct > 15000 && !avoid.motorways ? v.$3 : 0, label: v.$4),
     ];
     routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
-    final chosen = mode == RouteMode.chill
+    final chosen = mode == RouteMode.chill && avoid.motorways
         ? routes.reduce((a, b) => a.motorwayShare <= b.motorwayShare ? a : b)
         : routes.first;
     return RoutePlan(chosen, routes.first,

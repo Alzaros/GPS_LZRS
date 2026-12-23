@@ -40,4 +40,40 @@ void main() {
     expect(zones, hasLength(1));
     expect(zones.first.lengthMeters, lessThanOrEqualTo(4000));
   });
+
+  test('imprecise cameras (3 decimals) still give a zone', () {
+    expect(DangerZoneService.toleranceFor(6), closeTo(50, 1));
+    expect(DangerZoneService.toleranceFor(3), greaterThan(100));
+    expect(DangerZoneService.toleranceFor(1), DangerZoneService.maxTolerance);
+    const csv = 'Numéro;Type;Date;VMA ;Latitude; Longitude\n1;ETT;x;80;+46.001;+0.05\n2;ETT;x;80;+46.000700;+0.060000\n';
+    final cams = DangerZoneService.parseCameras(csv);
+    expect(cams, hasLength(2));
+    // 46.001 is ~110 m north of the route: dropped before, kept now.
+    final route = straightRoute();
+    expect(DangerZoneService.zonesFrom([cams[0].position], route), isEmpty);
+    expect(DangerZoneService.zonesFromCameras([cams[0]], route), hasLength(1));
+    // A precise camera 78 m away is on another road.
+    expect(DangerZoneService.zonesFromCameras([cams[1]], route), isEmpty);
+  });
+
+  test('announced 500 m before, kept until the end of the zone', () {
+    const zones = [DangerZone(1000, 1300), DangerZone(3000, 5000)];
+    expect(nextDangerZone(zones, 400), isNull);
+    expect(nextDangerZone(zones, 520), zones[0]);
+    expect(nextDangerZone(zones, 1299), zones[0]);
+    expect(nextDangerZone(zones, 1400), isNull);
+    expect(nextDangerZone(zones, 2600), zones[1]);
+    expect(nextDangerZone(zones, 4900), zones[1]);
+    expect(nextDangerZone(zones, 5100), isNull);
+  });
+
+  test('zone stretch to draw in purple', () {
+    final route = straightRoute();
+    final part = sliceLine(route.points, route.cumulated, 1000, 1500);
+    expect(part.length, greaterThanOrEqualTo(2));
+    final along0 = projectOnPolyline(part.first, route.points).alongMeters;
+    final along1 = projectOnPolyline(part.last, route.points).alongMeters;
+    expect(along0, closeTo(1000, 1));
+    expect(along1, closeTo(1500, 1));
+  });
 }

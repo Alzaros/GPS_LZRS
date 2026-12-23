@@ -20,20 +20,41 @@ class DangerZone {
   double get lengthMeters => endMeters - startMeters;
 }
 
+/// A fixed camera from the official list and how far from the route line it
+/// may be and still be on that road. The list gives some cameras with only
+/// 2 or 3 decimals (up to ~500 m off); with a fixed 40 m tolerance those
+/// were silently dropped, which is why some zones were never announced.
+class Camera {
+  final LatLon position;
+  final double toleranceMeters;
+  const Camera(this.position, [this.toleranceMeters = DangerZoneService.baseTolerance]);
+}
+
 /// Loads the official fixed speed camera list (Ministère de l'Intérieur,
 /// data.gouv.fr, Licence Ouverte) and turns it into danger zones on a route.
 class DangerZoneService {
   static const _datasetApi = 'https://www.data.gouv.fr/api/1/datasets/liste-des-radars-fixes-en-france/';
-  static const _cacheKey = 'radar_points_v1';
-  static const _cacheDateKey = 'radar_points_date_v1';
+  static const _cacheKey = 'radar_points_v2';
+  static const _cacheDateKey = 'radar_points_date_v2';
+
+  /// Distance between a precisely placed camera and the route line that
+  /// still counts as "on the route": camera on the other carriageway,
+  /// route drawn on the road axis.
+  static const baseTolerance = 50.0;
+
+  /// Most a badly placed camera is allowed to be from the route.
+  static const maxTolerance = 200.0;
+
+  /// The danger zone is announced this far before it starts.
+  static const announceMeters = 500.0;
   static const _refreshEvery = Duration(days: 7);
 
   final http.Client _client;
   DangerZoneService([http.Client? client]) : _client = client ?? http.Client();
 
-  List<LatLon>? _points;
+  List<Camera>? _points;
 
-  Future<List<LatLon>> _load() async {
+  Future<List<Camera>> _load() async {
     if (_points != null) return _points!;
     final prefs = await SharedPreferences.getInstance();
     final cached = prefs.getString(_cacheKey);
@@ -50,10 +71,11 @@ class DangerZoneService {
     } catch (_) {
       // offline: fall back to the cached list, even if old
     }
-    return _points = cached == null ? const [] : _decode(cached);
+    // Nothing at all: try again for the next route.
+    return cached == null ? const [] : _points = _decode(cached);
   }
 
-  Future<List<LatLon>> _download() async {
+  Future<List<Camera>> _download() async {
     final meta = await _client.get(Uri.parse(_datasetApi)).timeout(const Duration(seconds: 15));
     if (meta.statusCode != 200) return const [];
     final resources = (jsonDecode(utf8.decode(meta.bodyBytes)) as Map)['resources'] as List;
@@ -65,7 +87,7 @@ class DangerZoneService {
     if (csvs.isEmpty) return const [];
     final res = await _client.get(Uri.parse(csvs.first['url'] as String)).timeout(const Duration(seconds: 30));
     if (res.statusCode != 200) return const [];
-    return parseCsv(_decodeText(res.bodyBytes));
+    return parseCameras(_decodeText(res.bodyBytes));
   }
 
   static String _decodeText(List<int> bytes) {
@@ -78,7 +100,22 @@ class DangerZoneService {
 
   /// Parses the CSV without relying on exact column names: the delimiter is
   /// guessed and the latitude/longitude columns are found by name.
-  static List<LatLon> parseCsv(String text) {
+  static List<LatLon> parseCsv(String text) => [for (final c in parseCameras(text)) c.position];
+
+  /// Route tolerance for a coordinate written with [decimals] decimals: the
+  /// rounding alone can move it by half a unit of the last decimal.
+  static double toleranceFor(int decimals) {
+    final rounding = 0.5 * math.pow(10, -decimals) * 111000;
+    return math.min(maxTolerance, baseTolerance + rounding);
+  }
+
+  static int _decimals(String s) {
+    final t = s.trim().replaceAll(',', '.');
+    final dot = t.indexOf('.');
+    return dot < 0 ? 0 : t.length - dot - 1;
+  }
+
+  static List<Camera> parseCameras(String text) {
     final lines = const LineSplitter().convert(text).where((l) => l.trim().isNotEmpty).toList();
     if (lines.length < 2) return const [];
     final delimiter = lines.first.split(';').length >= lines.first.split(',').length ? ';' : ',';
@@ -88,29 +125,36 @@ class DangerZoneService {
     final lonIdx = header.indexWhere((h) => h.contains('lon') || h.contains('lng'));
     if (latIdx < 0 || lonIdx < 0) return const [];
     double? num(String s) => double.tryParse(s.replaceAll(',', '.'));
-    final out = <LatLon>[];
+    final out = <Camera>[];
     for (final l in lines.skip(1)) {
       final c = cells(l);
       if (c.length <= math.max(latIdx, lonIdx)) continue;
       final lat = num(c[latIdx]), lon = num(c[lonIdx]);
       if (lat == null || lon == null || lat.abs() > 90 || lon.abs() > 180) continue;
-      out.add(LatLon(lat, lon));
+      final decimals = math.min(_decimals(c[latIdx]), _decimals(c[lonIdx]));
+      out.add(Camera(LatLon(lat, lon), toleranceFor(decimals)));
     }
     return out;
   }
 
-  static String _encode(List<LatLon> pts) =>
-      jsonEncode([for (final p in pts) [p.lat, p.lon]]);
-  static List<LatLon> _decode(String s) => [
+  static String _encode(List<Camera> pts) =>
+      jsonEncode([for (final p in pts) [p.position.lat, p.position.lon, p.toleranceMeters]]);
+  static List<Camera> _decode(String s) => [
         for (final e in jsonDecode(s) as List)
-          LatLon(((e as List)[0] as num).toDouble(), (e[1] as num).toDouble()),
+          Camera(
+            LatLon(((e as List)[0] as num).toDouble(), (e[1] as num).toDouble()),
+            e.length > 2 ? (e[2] as num).toDouble() : baseTolerance,
+          ),
       ];
 
   /// Danger zones along [route]. Uses the cached camera list when offline.
   Future<List<DangerZone>> zonesFor(RouteResult route) async =>
-      zonesFrom(await _load(), route);
+      zonesFromCameras(await _load(), route);
 
-  static List<DangerZone> zonesFrom(List<LatLon> cameras, RouteResult route) {
+  static List<DangerZone> zonesFrom(List<LatLon> cameras, RouteResult route) =>
+      zonesFromCameras([for (final c in cameras) Camera(c)], route);
+
+  static List<DangerZone> zonesFromCameras(List<Camera> cameras, RouteResult route) {
     if (route.points.length < 2 || cameras.isEmpty) return const [];
     var s = 90.0, n = -90.0, w = 180.0, e = -180.0;
     for (final p in route.points) {
@@ -119,23 +163,40 @@ class DangerZoneService {
       w = math.min(w, p.lon);
       e = math.max(e, p.lon);
     }
-    const pad = 0.002;
+    const pad = 0.003;
     final total = route.cumulated.last;
     final zones = <DangerZone>[];
-    for (final c in cameras) {
+    for (final camera in cameras) {
+      final c = camera.position;
       if (c.lat < s - pad || c.lat > n + pad || c.lon < w - pad || c.lon > e + pad) continue;
       final proj = projectOnPolyline(c, route.points);
-      if (proj.distanceToLine > 40) continue;
+      if (proj.distanceToLine > camera.toleranceMeters) continue;
+      // Just behind the start: already passed, not on this route.
+      if (proj.alongMeters < 1 && _isBehind(c, route.points)) continue;
       final length = _zoneLength(route, proj.alongMeters);
       // The camera sits at a stable pseudo-random place inside the zone, so
       // the zone does not reveal where it is.
       final seed = (c.lat * 1e5).round() ^ (c.lon * 1e5).round();
       final offset = math.Random(seed).nextDouble() * length;
-      final start = (proj.alongMeters - offset).clamp(0.0, total);
-      zones.add(DangerZone(start, (start + length).clamp(0.0, total)));
+      // A route starting inside the zone keeps the zone's real end (it must
+      // not start again at full length).
+      final start = proj.alongMeters - offset;
+      zones.add(DangerZone(start.clamp(0.0, total), (start + length).clamp(0.0, total)));
     }
-    zones.sort((a, b) => a.startMeters.compareTo(b.startMeters));
-    // Merge overlapping zones.
+    return mergeZones(zones);
+  }
+
+  /// True when [c] is behind the first point of [line], seen in its direction.
+  static bool _isBehind(LatLon c, List<LatLon> line) {
+    final a = line.first;
+    final b = line.firstWhere((p) => distanceMeters(a, p) > 1, orElse: () => line.last);
+    final k = math.pow(math.cos(a.lat * math.pi / 180), 2);
+    return (c.lat - a.lat) * (b.lat - a.lat) + (c.lon - a.lon) * (b.lon - a.lon) * k < 0;
+  }
+
+  /// Sorted zones, overlapping ones joined.
+  static List<DangerZone> mergeZones(List<DangerZone> all) {
+    final zones = [...all]..sort((a, b) => a.startMeters.compareTo(b.startMeters));
     final merged = <DangerZone>[];
     for (final z in zones) {
       if (merged.isNotEmpty && z.startMeters <= merged.last.endMeters) {
@@ -156,4 +217,50 @@ class DangerZoneService {
     if (limit != null && limit <= 50) return 300;
     return 2000;
   }
+}
+
+/// Purple of the danger-zone banner and of the zone drawn on the route.
+const dangerZoneColor = 0xFF8E24AA;
+
+/// The zone the driver at [along] meters is in, or the next one starting
+/// within [DangerZoneService.announceMeters]; null otherwise.
+DangerZone? nextDangerZone(List<DangerZone> zones, double along) {
+  for (final z in zones) {
+    if (along > z.endMeters) continue;
+    if (z.startMeters - along <= DangerZoneService.announceMeters) return z;
+    return null; // zones are sorted: the next ones are even further
+  }
+  return null;
+}
+
+/// Zones of a route after a traffic refresh: same roads, but the route now
+/// starts at the car. They are moved, not looked up again: once the camera
+/// is behind the car the lookup would drop the zone, giving its place away.
+List<DangerZone> shiftZones(List<DangerZone> zones, double oldTotal, double newTotal) => [
+      for (final z in zones)
+        if (z.endMeters + newTotal - oldTotal > 0)
+          DangerZone(
+            (z.startMeters + newTotal - oldTotal).clamp(0.0, newTotal).toDouble(),
+            (z.endMeters + newTotal - oldTotal).clamp(0.0, newTotal).toDouble(),
+          ),
+    ];
+
+/// The part of the zone the car is in ([along] on [old]) that the new route
+/// [next], starting at the car, still follows. Null when the car is in no
+/// zone or leaves that road at once.
+DangerZone? carriedZone(List<DangerZone> zones, double along, RouteResult old, RouteResult next) {
+  for (final z in zones) {
+    if (along < z.startMeters || along >= z.endMeters) continue;
+    final rest = sliceLine(old.points, old.cumulated, along, z.endMeters);
+    if (rest.length < 2) return null;
+    final left = math.min(z.endMeters - along, next.cumulated.last);
+    var end = 0.0;
+    for (var d = 0.0; d <= left; d += 50) {
+      final part = sliceLine(next.points, next.cumulated, d, d + 1);
+      if (part.isEmpty || projectOnPolyline(part.first, rest).distanceToLine > 40) break;
+      end = math.min(d + 50, left);
+    }
+    return end > 0 ? DangerZone(0, end) : null;
+  }
+  return null;
 }

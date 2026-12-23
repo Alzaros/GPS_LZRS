@@ -39,8 +39,20 @@ class EngineProfile {
   /// Rapide: fastest legal route, any road.
   static const fastest = EngineProfile('Rapide', useHighways: 1.0);
 
-  /// Normal: Valhalla's balanced default, slightly drawn to the direct line.
-  static const normal = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.2);
+  /// The same without the motorway bias of `use_highways: 1`, which on some
+  /// trips (Bordeaux-Limoges) is a quarter of an hour slower. The quicker of
+  /// the two is the real fastest route.
+  static const fastestNeutral = EngineProfile('Rapide', useHighways: 0.5);
+
+  /// Normal: balanced between time and kilometres (fuel), main roads
+  /// welcome but not sought.
+  static const normal = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.4);
+
+  /// Normal with fewer toll motorways, tried first and kept only within
+  /// [RoutingService.normalMaxRatio]. Valhalla reacts to `use_tolls` in
+  /// steps: just under 0.5 a trip can lose half an hour, at 0.3 it leaves
+  /// every toll motorway (Niort-Bordeaux: 2 h 36 instead of 1 h 45).
+  static const normalFewerTolls = EngineProfile('Normal', useHighways: 0.5, useTolls: 0.45, useDistance: 0.4);
 
   /// Shortest distance: only the reference for the "never more than twice
   /// the distance" rule.
@@ -56,13 +68,28 @@ class EngineProfile {
     EngineProfile('Chill', useHighways: 0.3, useTolls: 0.4),
   ];
 
+  /// The same profile asking the engine for [n] alternates as well.
+  EngineProfile withAlternates(int n) => EngineProfile(
+        label,
+        useHighways: useHighways,
+        useTolls: useTolls,
+        useDistance: useDistance,
+        shortest: shortest,
+        excludeTolls: excludeTolls,
+        excludeHighways: excludeHighways,
+        excludeFerries: excludeFerries,
+        alternates: n,
+      );
+
   /// The same profile with the per-trip exclusions added.
   EngineProfile withAvoid(RouteAvoid avoid) {
     if (!avoid.any) return this;
     final tolls = avoid.tolls, motorways = avoid.motorways, ferries = avoid.ferries;
     return EngineProfile(
       label,
-      useHighways: motorways ? 0.0 : useHighways,
+      // Kept: motorways are excluded anyway, and this still tells how much
+      // the nationales are welcome.
+      useHighways: useHighways,
       useTolls: tolls ? 0.0 : useTolls,
       useDistance: useDistance,
       shortest: shortest,
@@ -94,12 +121,15 @@ class OfflineRouter {
 
   /// Main route then alternates (if asked), with legal-speed travel times.
   /// Streets at [avoid] points are left out (live jams, closures).
+  /// [heading] (degrees) is the car's direction: the route starts that way
+  /// when the road allows it. [attributes] false skips road classes and
+  /// speed limits, for trial routes where only the time matters.
   Future<List<RouteResult>> routes(LatLon from, LatLon to, EngineProfile profile,
-      {List<LatLon> avoid = const []}) async {
+      {List<LatLon> avoid = const [], double? heading, bool attributes = true}) async {
     if (!await _engine.open()) throw OfflineUnavailable('no tiles');
     final Map<String, dynamic> json;
     try {
-      json = await _engine.route(buildRouteRequest(from, to, profile, avoid: avoid));
+      json = await _engine.route(buildRouteRequest(from, to, profile, avoid: avoid, heading: heading));
     } on PlatformException catch (e) {
       throw OfflineUnavailable(e.message ?? e.code);
     }
@@ -111,15 +141,17 @@ class OfflineRouter {
       ];
       for (final trip in trips) {
         final shape = ((trip['legs'] as List).first as Map)['shape'] as String;
-        Map<String, dynamic>? attributes;
-        try {
-          attributes = await _engine.traceAttributes(buildAttributesRequest(shape));
-        } catch (_) {
-          attributes = null; // the route is still usable without speed limits
+        Map<String, dynamic>? edges;
+        if (attributes) {
+          try {
+            edges = await _engine.traceAttributes(buildAttributesRequest(shape));
+          } catch (_) {
+            edges = null; // the route is still usable without speed limits
+          }
         }
         RouteResult parsed;
         try {
-          parsed = parseTrip(trip, attributes, profile.label);
+          parsed = parseTrip(trip, edges, profile.label);
         } catch (_) {
           parsed = parseTrip(trip, null, profile.label); // odd attributes: ignore them
         }
@@ -134,9 +166,16 @@ class OfflineRouter {
   }
 
   static Map<String, dynamic> buildRouteRequest(LatLon from, LatLon to, EngineProfile p,
-          {List<LatLon> avoid = const []}) =>
+          {List<LatLon> avoid = const [], double? heading}) =>
       {
-        'locations': [from.toJson(), to.toJson()],
+        'locations': [
+          {
+            ...from.toJson(),
+            if (heading != null) 'heading': heading.round() % 360,
+            if (heading != null) 'heading_tolerance': 60,
+          },
+          to.toJson(),
+        ],
         if (avoid.isNotEmpty) 'exclude_locations': [for (final a in avoid) a.toJson()],
         'costing': 'auto',
         'costing_options': {
@@ -212,7 +251,7 @@ class OfflineRouter {
         _extend(motorwayRanges, start, end);
       }
       if (isMajorRoad(e)) major += end - start;
-      final limit = (e['speed_limit'] as num?)?.toInt();
+      final limit = displayedLimit((e['speed_limit'] as num?)?.toInt());
       // 0 = unknown, 255 = unlimited in Valhalla.
       if (limit != null && limit > 0 && limit < 255) {
         final last = speedLimits.isEmpty ? null : speedLimits.last;
@@ -242,6 +281,16 @@ class OfflineRouter {
       ..liveTraffic = false
       ..majorRoadMeters = major;
   }
+
+  /// Legal limit for an engine limit. The tiles count 30 km/h streets as
+  /// faster ones (tool/zone30_as_40.py): 49 marks such a street, so 30 is
+  /// shown. Older tiles used 40, which a real 40 cannot be told from: no
+  /// limit is shown rather than a wrong one.
+  static int? displayedLimit(int? kmh) => switch (kmh) {
+        49 => 30,
+        40 => null,
+        _ => kmh,
+      };
 
   static final _majorRef = RegExp(r'^\s*[AN]\s?\d');
 

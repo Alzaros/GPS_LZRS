@@ -30,8 +30,24 @@ class TrafficJamsService {
   static bool worthAvoiding(int category, int magnitude, int delay) =>
       category == 8 || (category == 6 && (magnitude >= 2 || delay >= 60));
 
+  /// Incidents change slowly and the free quota is small (2,500 requests a
+  /// month): an answer is reused this long for any route inside its box.
+  static const cacheFor = Duration(minutes: 2);
+
+  /// Set when TomTom refuses because the quota is spent: jam avoidance is
+  /// then off, and the screen says so. Cleared by the next answer.
+  bool quotaReached = false;
+
+  final List<_CachedBox> _cache = [];
+
+  /// Jams along [route]. Long trips are cut into up to 4 parts that each fit
+  /// TomTom's box limit.
   Future<List<Jam>> around(List<LatLon> route) async {
     if (Config.tomtomKey.isEmpty || route.isEmpty) return const [];
+    return _around(route, 4);
+  }
+
+  Future<List<Jam>> _around(List<LatLon> route, int maxParts) async {
     var minLat = route.first.lat, maxLat = minLat, minLon = route.first.lon, maxLon = minLon;
     for (final p in route) {
       if (p.lat < minLat) minLat = p.lat;
@@ -40,14 +56,41 @@ class TrafficJamsService {
       if (p.lon > maxLon) maxLon = p.lon;
     }
     const pad = 0.01; // about 1 km
-    minLat -= pad;
-    maxLat += pad;
-    minLon -= pad;
-    maxLon += pad;
+    // Rounded outwards to 0.05°, so near-identical routes share one request.
+    double down(double v) => ((v - pad) * 20).floor() / 20;
+    double up(double v) => ((v + pad) * 20).ceil() / 20;
+    minLat = down(minLat);
+    maxLat = up(maxLat);
+    minLon = down(minLon);
+    maxLon = up(maxLon);
     final area = distanceMeters(LatLon(minLat, minLon), LatLon(maxLat, minLon)) *
         distanceMeters(LatLon(minLat, minLon), LatLon(minLat, maxLon)) /
         1e6;
-    if (area > _maxAreaKm2) return const [];
+    if (area > _maxAreaKm2) {
+      if (maxParts < 2 || route.length < 4) return const [];
+      final half = route.length ~/ 2;
+      final parts = await Future.wait([
+        _around(route.sublist(0, half + 1), maxParts ~/ 2),
+        _around(route.sublist(half), maxParts ~/ 2),
+      ]);
+      return [...parts[0], ...parts[1]];
+    }
+    final now = DateTime.now();
+    _cache.removeWhere((c) => now.difference(c.at) > cacheFor);
+    for (final c in _cache) {
+      if (c.south <= minLat && c.north >= maxLat && c.west <= minLon && c.east >= maxLon) return c.jams;
+    }
+    final entry = _CachedBox(minLat, minLon, maxLat, maxLon, now, _fetch(minLat, minLon, maxLat, maxLon));
+    _cache.add(entry);
+    try {
+      return await entry.jams;
+    } catch (_) {
+      _cache.remove(entry);
+      rethrow;
+    }
+  }
+
+  Future<List<Jam>> _fetch(double minLat, double minLon, double maxLat, double maxLon) async {
 
     final uri = Uri.https('api.tomtom.com', '/traffic/services/5/incidentDetails', {
       'key': Config.tomtomKey,
@@ -57,7 +100,9 @@ class TrafficJamsService {
       'timeValidityFilter': 'present',
     });
     final res = await _client.get(uri).timeout(Config.httpTimeout);
-    if (res.statusCode != 200) return const [];
+    if (res.statusCode == 403 || res.statusCode == 429) quotaReached = true;
+    if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
+    quotaReached = false;
     return parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
   }
 
@@ -79,6 +124,13 @@ class TrafficJamsService {
     }
     return jams;
   }
+}
+
+class _CachedBox {
+  final double south, west, north, east;
+  final DateTime at;
+  final Future<List<Jam>> jams;
+  const _CachedBox(this.south, this.west, this.north, this.east, this.at, this.jams);
 }
 
 /// Points on the jams that lie on [route], for Valhalla's `exclude_locations`
