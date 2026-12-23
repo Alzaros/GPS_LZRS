@@ -19,8 +19,9 @@ class GuidanceState {
     required this.alongMeters,
   });
 
-  static GuidanceState compute(LatLon position, RouteResult route) {
-    final proj = projectOnPolyline(position, route.points);
+  /// [lastAlong]: where the car was on this same route at the previous fix.
+  static GuidanceState compute(LatLon position, RouteResult route, {double? lastAlong}) {
+    final proj = _locate(position, route, lastAlong);
     final total = route.cumulated.isEmpty ? 0.0 : route.cumulated.last;
     Maneuver? next;
     for (final m in route.maneuvers) {
@@ -38,6 +39,18 @@ class GuidanceState {
       alongMeters: proj.alongMeters,
     );
   }
+}
+
+/// Where the car is on [route]. When the route passes twice at the same
+/// place (loop, way back on the same road), the passage that follows
+/// [lastAlong] wins, unless another part is clearly closer (GPS lost in a
+/// tunnel, shortcut).
+Projection _locate(LatLon position, RouteResult route, double? lastAlong) {
+  final nearest = projectOnPolyline(position, route.points, cumulated: route.cumulated);
+  if (lastAlong == null) return nearest;
+  final next = projectOnPolyline(position, route.points,
+      cumulated: route.cumulated, from: lastAlong - 100, to: lastAlong + 300);
+  return next.distanceToLine <= nearest.distanceToLine + 20 ? next : nearest;
 }
 
 /// Banner arrow for a TomTom maneuver type.
