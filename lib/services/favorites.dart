@@ -87,6 +87,10 @@ class SettingsStore {
   Future<String> themeMode() async => (await _p).getString('theme_mode') ?? 'auto';
   Future<void> setThemeMode(String v) async => (await _p).setString('theme_mode', v);
 
+  /// Tilted map during a trip (true) or flat.
+  Future<bool> map3d() async => (await _p).getBool('map_3d') ?? true;
+  Future<void> setMap3d(bool v) async => (await _p).setBool('map_3d', v);
+
   /// App language: 'auto' (follow the phone), 'fr' or 'en'.
   Future<String> language() async => (await _p).getString('language') ?? 'auto';
   Future<void> setLanguage(String v) async => (await _p).setString('language', v);
