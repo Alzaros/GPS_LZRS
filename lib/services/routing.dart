@@ -247,6 +247,11 @@ class RoutingService {
         if (plans[i] != null) RouteMode.values[i]: plans[i]!,
     };
     if (out.isEmpty) throw errors[mode] ?? errors.values.first;
+    final fast = out[RouteMode.fast], normal = out[RouteMode.normal];
+    if (fast != null && normal != null) {
+      out[RouteMode.fast] =
+          neverSlowerThan(fast, normal, sameRules: avoidFor(RouteMode.fast) == avoidFor(RouteMode.normal));
+    }
     return separateModes(out);
   }
 
@@ -403,14 +408,18 @@ class RoutingService {
   }
 
   /// Our fastest routes, quickest first. `use_highways: 1` favours
-  /// motorways even when they are slower, so the neutral profile competes.
+  /// motorways even when they are slower, and the engine's costs are not
+  /// exactly its times: the neutral and Normal profiles compete too.
   Future<List<RouteResult>> _fastestRaws(OfflineRouter engine, LatLon from, LatLon to, RouteAvoid avoid,
       {int alternates = 0}) async {
     final profile = EngineProfile.fastest.withAvoid(avoid);
     final main = await _tryEngineAll(
         engine, from, to, alternates > 0 ? profile.withAlternates(alternates) : profile);
-    final neutral = await _tryEngineAll(engine, from, to, EngineProfile.fastestNeutral.withAvoid(avoid));
-    final best = [...main.take(1), ...neutral]
+    final others = [
+      for (final p in const [EngineProfile.fastestNeutral, EngineProfile.normal])
+        ...await _tryEngineAll(engine, from, to, p.withAvoid(avoid)),
+    ];
+    final best = [...main.take(1), ...others]
       ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
     if (best.isEmpty) throw OfflineUnavailable('no route');
     return distinctRoutes([...best, ...main.skip(1)]);
@@ -912,6 +921,21 @@ List<RouteResult> chillOrder(List<RouteResult> routes, int limitSeconds) {
   final slower = routes.where((r) => jamAwareSeconds(r) > limitSeconds).toList()
     ..sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)));
   return [...inLimit, ...slower];
+}
+
+/// Rapide is never slower than Normal, except to avoid a jam: when a Normal
+/// choice is quicker than Rapide's and still ahead with jam minutes counted
+/// double, Rapide takes it. [sameRules]: both modes avoid the same roads.
+RoutePlan neverSlowerThan(RoutePlan fast, RoutePlan normal, {bool sameRules = true}) {
+  if (!sameRules) return fast;
+  final mine = fast.chosen;
+  RouteResult? best;
+  for (final r in normal.options) {
+    if (r.liveTraffic != mine.liveTraffic || r.travelTimeSeconds >= mine.travelTimeSeconds) continue;
+    if (jamAwareSeconds(r) > jamAwareSeconds(mine)) continue; // mine avoids a jam
+    if (best == null || jamAwareSeconds(r) < jamAwareSeconds(best)) best = r;
+  }
+  return best == null ? fast : RoutePlan(best, best, [mine, ...fast.alternatives]);
 }
 
 /// Makes the modes show different routes. Normal is the reference; Rapide

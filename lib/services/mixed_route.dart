@@ -23,7 +23,7 @@ class MixedRouteFinder {
   static const minMotorwayMeters = 20000.0;
 
   /// Shares of the small-road route that are tried, longest first.
-  static const _shares = [0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2];
+  static const _shares = [0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1];
 
   final OfflineRouter _engine;
   final EngineProfile _calm;
@@ -32,7 +32,9 @@ class MixedRouteFinder {
 
   MixedRouteFinder(this._engine, {RouteAvoid avoid = const RouteAvoid(), this.heading})
       : _calm = EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
-        _fast = EngineProfile.fastest.withAvoid(avoid);
+        // The motorway part: this profile is as quick as Rapide's or quicker
+        // on real trips, with fewer kilometres.
+        _fast = EngineProfile.normal.withAvoid(avoid);
 
   /// Up to two mixes (small roads first, small roads last) within
   /// [limitSeconds] at legal speeds. [calm] is the small-road route when it

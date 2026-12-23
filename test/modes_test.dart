@@ -34,6 +34,22 @@ void main() {
     expect(chill[1].travelTimeSeconds, 1500);
   });
 
+  test('Rapide is never slower than Normal, except to avoid a jam', () {
+    RouteResult r(int seconds, double m, int delay) => RouteResult(
+        label: 'x', points: const [LatLon(46, 0), LatLon(46, 0.1)], travelTimeSeconds: seconds,
+        trafficDelaySeconds: delay, lengthMeters: m, motorwayMeters: 0, hasToll: false,
+        maneuvers: const [], traffic: const []);
+    final slow = r(6240, 193000, 0), quick = r(6120, 187000, 0), jammed = r(6120, 187000, 600);
+    final fast = RoutePlan(slow, slow);
+    expect(neverSlowerThan(fast, RoutePlan(quick, quick)).options, [quick, slow]);
+    // 2 min quicker but 10 min of it in a jam: Rapide keeps its road.
+    expect(neverSlowerThan(fast, RoutePlan(jammed, jammed)).chosen, slow);
+    // Motorways ticked off in one mode only: not comparable.
+    expect(neverSlowerThan(fast, RoutePlan(quick, quick), sameRules: false).chosen, slow);
+    // Legal-speed time against a live one: not comparable.
+    expect(neverSlowerThan(fast, RoutePlan(r(6000, 180000, 0)..liveTraffic = false, quick)).chosen, slow);
+  });
+
   test('Chill alternatives: least big road within the slider first', () {
     final calm = route(2000, 20000, major: 0);
     final some = route(1900, 19000, major: 6000); // 6 km of N for 100 s

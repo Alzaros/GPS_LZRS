@@ -230,8 +230,8 @@ void main() {
       expect(plan.fastest.travelTimeSeconds, 3000);
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
-      // Shortest-distance reference + 2 fastest + 4 Chill variants.
-      expect(engine.requests.length, 7);
+      // Shortest-distance reference + 3 fastest + 4 Chill variants.
+      expect(engine.requests.length, 8);
     });
 
     test('never more than twice the shortest distance', () async {
