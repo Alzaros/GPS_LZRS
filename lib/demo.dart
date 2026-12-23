@@ -94,7 +94,7 @@ class Demo {
     final direct = distanceMeters(from, to);
     // Mode decides how fast and how "motorway" each variant is.
     final variants = <(double bend, double kmh, double motorway, String label)>[
-      (0.0, mode == RouteMode.chill ? 55 : 70, mode == RouteMode.chill ? 0.1 : 0.5, 'A'),
+      (0.0, mode == RouteMode.chill && avoid.motorways ? 55 : 70, 0.5, 'A'), // Chill: the motorway mix
       (0.18, mode == RouteMode.fast ? 62 : 58, 0.2, 'B'),
       (-0.12, 50, 0.0, 'C'),
     ];
@@ -103,7 +103,7 @@ class Demo {
         _route(from, to, bend: v.$1, kmh: v.$2, motorwayShare: direct > 15000 && !avoid.motorways ? v.$3 : 0, label: v.$4),
     ];
     routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
-    final chosen = mode == RouteMode.chill
+    final chosen = mode == RouteMode.chill && avoid.motorways
         ? routes.reduce((a, b) => a.motorwayShare <= b.motorwayShare ? a : b)
         : routes.first;
     return RoutePlan(chosen, routes.first,

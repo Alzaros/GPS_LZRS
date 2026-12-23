@@ -76,8 +76,12 @@ class SettingsStore {
   Future<String?> routeMode() async => (await _p).getString('route_mode');
   Future<void> setRouteMode(String v) async => (await _p).setString('route_mode', v);
 
-  Future<int> detourMinutes(int fallback) async => (await _p).getInt('detour_min') ?? fallback;
-  Future<void> setDetourMinutes(int v) async => (await _p).setInt('detour_min', v);
+  /// v2: the detour is now measured against the real fastest route (motorway
+  /// included), so a value chosen for the old meaning is not reused.
+  static const _detourKey = 'detour_min_v2';
+
+  Future<int> detourMinutes(int fallback) async => (await _p).getInt(_detourKey) ?? fallback;
+  Future<void> setDetourMinutes(int v) async => (await _p).setInt(_detourKey, v);
 
   /// Map theme: 'auto' (dark between sunset and sunrise), 'light' or 'dark'.
   Future<String> themeMode() async => (await _p).getString('theme_mode') ?? 'auto';

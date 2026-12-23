@@ -28,6 +28,10 @@ double distanceMeters(LatLon a, LatLon b) {
   return 2 * _earthRadius * math.asin(math.sqrt(h));
 }
 
+/// Direction from [a] to [b] in degrees (0 north, 90 east).
+double bearingDegrees(LatLon a, LatLon b) =>
+    (math.atan2((b.lon - a.lon) * math.cos(_rad(a.lat)), b.lat - a.lat) * 180 / math.pi + 360) % 360;
+
 /// Projection of a point onto a polyline: distance to the line and
 /// distance travelled from the start of the line to the projected point.
 class Projection {

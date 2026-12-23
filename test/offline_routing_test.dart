@@ -222,7 +222,7 @@ void main() {
         1.0: trip(seconds: 3000, km: 60),
         0.0: trip(seconds: 4200, km: 55),
         0.1: trip(seconds: 3480, km: 57),
-        0.3: trip(seconds: 3000, km: 60), // duplicate of the fastest
+        0.3: trip(seconds: 3540, km: 58),
       });
       final client = MockClient((_) async => http.Response('TomTom unavailable', 503));
       final service = RoutingService(client, null, OfflineRouter(engine));
@@ -230,8 +230,8 @@ void main() {
       expect(plan.fastest.travelTimeSeconds, 3000);
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
-      // Shortest-distance reference + fastest + 4 Chill variants.
-      expect(engine.requests.length, 6);
+      // Shortest-distance reference + 2 fastest + 4 Chill variants.
+      expect(engine.requests.length, 7);
     });
 
     test('never more than twice the shortest distance', () async {
@@ -243,7 +243,7 @@ void main() {
       });
       final client = MockClient((_) async => http.Response('TomTom unavailable', 503));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 20);
       expect(plan.chosen.lengthMeters, 45000);
       expect(plan.alternatives.any((r) => r.lengthMeters > 50000), isFalse);
     });
@@ -412,31 +412,6 @@ void main() {
       final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));
       expect((avoided['exclude_locations'] as List), isNotEmpty);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
-  });
-
-  test('Chill prefers the route with the fewest km on big roads', () {
-    RouteResult r(int s, double major) => RouteResult(
-        label: 'x',
-        points: const [LatLon(46, 0), LatLon(46, 0.1)],
-        travelTimeSeconds: s,
-        trafficDelaySeconds: 0,
-        lengthMeters: 30000,
-        motorwayMeters: 0,
-        hasToll: false,
-        maneuvers: const [],
-        traffic: const [])
-      ..majorRoadMeters = major;
-    final routes = [r(1800, 20000), r(2000, 8000), r(2300, 1500), r(2500, 0), r(2100, 1200)];
-    // Limit 40 min: 2500 s is too slow. 2100 s with 1.2 km of big road
-    // (score 2124) beats 2000 s with 8 km (2160) and 2300 s with 1.5 km.
-    expect(calmestIndex(routes, 2400, (_) => true), 4);
-    // 2500 s with no big road at all is 6 min 40 slower to avoid 1.2 km:
-    // not negligible, still 2100 s.
-    expect(calmestIndex(routes, 2600, (_) => true), 4);
-    expect(calmestIndex(routes, 1900, (_) => true), -1);
-    // Avoiding 10 km of nationale for 2 more minutes: the départementale.
-    final n = [r(1800, 20000), r(1900, 10000), r(2020, 0)];
-    expect(calmestIndex(n, 2400, (_) => true), 2);
   });
 
   test('big roads: motorway, trunk, A.. and N.. numbers', () {

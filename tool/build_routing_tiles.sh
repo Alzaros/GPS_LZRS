@@ -39,7 +39,7 @@ if [ "$#" -gt 1 ]; then
   set -- "$work/input.osm.pbf"
 fi
 
-# Routing-only tweak: 30 km/h streets count as ZONE30_SPEED km/h, default 50
+# Routing-only tweak: 30 km/h streets count as ZONE30_SPEED km/h, default 49
 # (tool/zone30_as_40.py).
 if [ "${ZONE30_AS_40:-1}" = "1" ]; then
   if [ "$#" -gt 1 ]; then echo "expected one input after merge" >&2; exit 1; fi

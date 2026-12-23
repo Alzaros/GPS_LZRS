@@ -71,7 +71,8 @@ class DangerZoneService {
     } catch (_) {
       // offline: fall back to the cached list, even if old
     }
-    return _points = cached == null ? const [] : _decode(cached);
+    // Nothing at all: try again for the next route.
+    return cached == null ? const [] : _points = _decode(cached);
   }
 
   Future<List<Camera>> _download() async {
@@ -170,16 +171,32 @@ class DangerZoneService {
       if (c.lat < s - pad || c.lat > n + pad || c.lon < w - pad || c.lon > e + pad) continue;
       final proj = projectOnPolyline(c, route.points);
       if (proj.distanceToLine > camera.toleranceMeters) continue;
+      // Just behind the start: already passed, not on this route.
+      if (proj.alongMeters < 1 && _isBehind(c, route.points)) continue;
       final length = _zoneLength(route, proj.alongMeters);
       // The camera sits at a stable pseudo-random place inside the zone, so
       // the zone does not reveal where it is.
       final seed = (c.lat * 1e5).round() ^ (c.lon * 1e5).round();
       final offset = math.Random(seed).nextDouble() * length;
-      final start = (proj.alongMeters - offset).clamp(0.0, total);
-      zones.add(DangerZone(start, (start + length).clamp(0.0, total)));
+      // A route starting inside the zone keeps the zone's real end (it must
+      // not start again at full length).
+      final start = proj.alongMeters - offset;
+      zones.add(DangerZone(start.clamp(0.0, total), (start + length).clamp(0.0, total)));
     }
-    zones.sort((a, b) => a.startMeters.compareTo(b.startMeters));
-    // Merge overlapping zones.
+    return mergeZones(zones);
+  }
+
+  /// True when [c] is behind the first point of [line], seen in its direction.
+  static bool _isBehind(LatLon c, List<LatLon> line) {
+    final a = line.first;
+    final b = line.firstWhere((p) => distanceMeters(a, p) > 1, orElse: () => line.last);
+    final k = math.pow(math.cos(a.lat * math.pi / 180), 2);
+    return (c.lat - a.lat) * (b.lat - a.lat) + (c.lon - a.lon) * (b.lon - a.lon) * k < 0;
+  }
+
+  /// Sorted zones, overlapping ones joined.
+  static List<DangerZone> mergeZones(List<DangerZone> all) {
+    final zones = [...all]..sort((a, b) => a.startMeters.compareTo(b.startMeters));
     final merged = <DangerZone>[];
     for (final z in zones) {
       if (merged.isNotEmpty && z.startMeters <= merged.last.endMeters) {
@@ -212,6 +229,38 @@ DangerZone? nextDangerZone(List<DangerZone> zones, double along) {
     if (along > z.endMeters) continue;
     if (z.startMeters - along <= DangerZoneService.announceMeters) return z;
     return null; // zones are sorted: the next ones are even further
+  }
+  return null;
+}
+
+/// Zones of a route after a traffic refresh: same roads, but the route now
+/// starts at the car. They are moved, not looked up again: once the camera
+/// is behind the car the lookup would drop the zone, giving its place away.
+List<DangerZone> shiftZones(List<DangerZone> zones, double oldTotal, double newTotal) => [
+      for (final z in zones)
+        if (z.endMeters + newTotal - oldTotal > 0)
+          DangerZone(
+            (z.startMeters + newTotal - oldTotal).clamp(0.0, newTotal).toDouble(),
+            (z.endMeters + newTotal - oldTotal).clamp(0.0, newTotal).toDouble(),
+          ),
+    ];
+
+/// The part of the zone the car is in ([along] on [old]) that the new route
+/// [next], starting at the car, still follows. Null when the car is in no
+/// zone or leaves that road at once.
+DangerZone? carriedZone(List<DangerZone> zones, double along, RouteResult old, RouteResult next) {
+  for (final z in zones) {
+    if (along < z.startMeters || along >= z.endMeters) continue;
+    final rest = sliceLine(old.points, old.cumulated, along, z.endMeters);
+    if (rest.length < 2) return null;
+    final left = math.min(z.endMeters - along, next.cumulated.last);
+    var end = 0.0;
+    for (var d = 0.0; d <= left; d += 50) {
+      final part = sliceLine(next.points, next.cumulated, d, d + 1);
+      if (part.isEmpty || projectOnPolyline(part.first, rest).distanceToLine > 40) break;
+      end = math.min(d + 50, left);
+    }
+    return end > 0 ? DangerZone(0, end) : null;
   }
   return null;
 }

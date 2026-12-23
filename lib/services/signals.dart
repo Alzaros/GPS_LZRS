@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -37,28 +38,60 @@ class SignalsService {
     return [for (final r in routes) _countOn(r, nodes)];
   }
 
+  /// The traffic lights only break ties: the route never waits longer than
+  /// this for them. A slower answer still fills the cache for next time.
+  static const maxWait = Duration(milliseconds: 2500);
+
+  /// After a failure, Overpass is left alone for a while.
+  static const retryAfter = Duration(minutes: 5);
+
+  DateTime? _failedAt;
+  (_Box, Future<List<_Node>?>)? _pending;
+
   Future<List<_Node>?> _nodes(_Box box) async {
     final cached = _cachedBox;
     if (cached != null && cached.contains(box)) return _cachedNodes;
+    final failed = _failedAt;
+    if (failed != null && DateTime.now().difference(failed) < retryAfter) return null;
+    var pending = _pending;
+    if (pending == null || !pending.$1.contains(box)) {
+      pending = (box, _download(box));
+      _pending = pending;
+      final mine = pending;
+      unawaited(mine.$2.whenComplete(() {
+        if (identical(_pending, mine)) _pending = null;
+      }));
+    }
+    return pending.$2.timeout(maxWait, onTimeout: () => null);
+  }
+
+  Future<List<_Node>?> _download(_Box box) async {
     final query = '[out:json][timeout:15];'
         'node["highway"~"^(traffic_signals|stop)\$"](${box.south},${box.west},${box.north},${box.east});'
         'out;';
     try {
       final res = await _client
-          .post(Uri.https('overpass-api.de', '/api/interpreter'), body: {'data': query})
+          .post(Uri.https('overpass-api.de', '/api/interpreter'),
+              headers: const {'User-Agent': 'GPS-LZRS/1.0 (personal navigation app)'}, body: {'data': query})
           .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return null;
+      if (res.statusCode != 200) {
+        _failedAt = DateTime.now();
+        return null;
+      }
       final json = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-      _cachedNodes = [
+      final nodes = [
         for (final e in json['elements'] as List? ?? const [])
           _Node(
             LatLon((e['lat'] as num).toDouble(), (e['lon'] as num).toDouble()),
             (e['tags'] as Map?)?['highway'] == 'traffic_signals',
           ),
       ];
+      _failedAt = null;
+      _cachedNodes = nodes;
       _cachedBox = box;
-      return _cachedNodes;
+      return nodes;
     } catch (_) {
+      _failedAt = DateTime.now();
       return null; // offline or Overpass busy: fall back to TomTom times only
     }
   }

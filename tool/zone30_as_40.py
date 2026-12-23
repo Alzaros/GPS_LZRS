@@ -1,14 +1,15 @@
 """Routing-only tweak (Alban): count 30 km/h streets as faster ones.
 
-Speed: ZONE30_SPEED environment variable, default 50 (Alban, 2026-12-11;
-was 40). The script keeps its old name so the build stays the same.
+Speed: ZONE30_SPEED environment variable, default 49: "count them as 50"
+(Alban, 2026-12-11), one less because no real limit is 49. The app
+recognises it and shows the legal 30 (OfflineRouter.displayedLimit). The script keeps its old name so the build stays the same.
 
 Bordeaux is full of 30 zones; at 30 km/h the engine avoids them in favour of
 big avenues. Valhalla takes edge speeds from `maxspeed`, so ways limited to
 30 get maxspeed=ZONE30_SPEED in the copy of the OSM data the routing graph is built
 from. Displayed times stay real: they come from TomTom live traffic.
 
-Usage: ZONE30_SPEED=50 python zone30_as_40.py IN_WAYS.osm.pbf OUT_WAYS.osm.pbf
+Usage: ZONE30_SPEED=49 python zone30_as_40.py IN_WAYS.osm.pbf OUT_WAYS.osm.pbf
 IN_WAYS holds only the 30 km/h ways (osmium tags-filter, see
 build_routing_tiles.sh); OUT_WAYS gets the same ways with the new tags.
 """
@@ -17,7 +18,7 @@ import sys
 
 import osmium
 
-SPEED = os.environ.get("ZONE30_SPEED", "50")
+SPEED = os.environ.get("ZONE30_SPEED", "49")
 
 SPEED_KEYS = ("maxspeed", "maxspeed:forward", "maxspeed:backward")
 ZONE30 = {"FR:30", "FR:zone30", "FR:zone:30"}
