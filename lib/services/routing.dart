@@ -764,7 +764,7 @@ class RoutingService {
       bool allowMotorways = false,
       int alternatives = 0}) async {
     if (Config.tomtomKey.isEmpty) {
-      throw RoutingException(tr('Clé TomTom manquante dans ce build.', 'TomTom key missing in this build.'));
+      throw RoutingException(tr('Clé TomTom manquante : ajoute-la dans les réglages.', 'TomTom key missing: add it in the settings.'));
     }
     final locations = '${from.lat},${from.lon}:${to.lat},${to.lon}';
     final avoid = {'unpavedRoads', ...extraAvoid, ..._avoid.copyWith(motorways: allowMotorways ? false : null).tomtom}.toList();

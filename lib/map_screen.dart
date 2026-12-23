@@ -27,6 +27,7 @@ import 'services/offline_auto.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
+import 'tomtom_key_dialog.dart';
 
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
@@ -90,6 +91,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   /// HTTP code when TomTom refuses the traffic tiles of the map.
   int? _trafficRefusal;
+
+  /// Changes when the TomTom key does: the map is rebuilt with the new tiles.
+  int _mapRevision = 0;
 
   // Search and favourites
   List<Place> _results = [];
@@ -386,10 +390,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       return;
     }
     await _optional(() => MapOverlays.addDangerZones(map));
-    await _optional(() async {
-      await MapOverlays.addTraffic(map, night: _night);
-      await MapOverlays.setTrafficVisible(map, _trafficLayer);
-    });
+    if (Config.tomtomKey.isNotEmpty) {
+      await _optional(() async {
+        await MapOverlays.addTraffic(map, night: _night);
+        await MapOverlays.setTrafficVisible(map, _trafficLayer);
+      });
+    }
 
     await _addRouteLayers(map);
     _loadDangerLines(map);
@@ -420,7 +426,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   /// Says so when TomTom refuses the map's traffic, instead of an empty map.
   Future<void> _checkTraffic() async {
-    if (Demo.enabled || !_trafficLayer) return;
+    if (Demo.enabled || !_trafficLayer || Config.tomtomKey.isEmpty) return;
     try {
       final code = await _jams.tileRefusal(_position ?? Config.defaultPosition);
       if (mounted) setState(() => _trafficRefusal = code);
@@ -1517,6 +1523,21 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   // ---------------------------------------------------------------- Settings
 
+  /// The key is typed once and kept on the phone only. The saved key is not
+  /// shown again; an empty field changes nothing.
+  Future<void> _editTomtomKey() async {
+    final typed = await showDialog<String>(context: context, builder: (_) => const TomtomKeyDialog());
+    final key = typed?.trim() ?? '';
+    if (key.isEmpty || !mounted) return;
+    await _settings.setTomtomKey(key);
+    if (!mounted) return;
+    setState(() {
+      Config.tomtomKey = key;
+      _trafficRefusal = null;
+      _mapRevision++; // the traffic tiles carry the key
+    });
+  }
+
   void _openSettings() {
     showModalBottomSheet<void>(
       context: context,
@@ -1527,7 +1548,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             setSheet(() {});
           }
 
-          return Padding(
+          return SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -1598,7 +1619,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     update(() => _trafficLayer = v);
                     _settings.setTrafficLayer(v);
                     final map = _map;
-                    if (_styleReady && map != null) {
+                    if (_styleReady && map != null && (Demo.enabled || Config.tomtomKey.isNotEmpty)) {
                       MapOverlays.setTrafficVisible(map, v, demo: Demo.enabled);
                     }
                     if (v) _checkTraffic();
@@ -1614,6 +1635,19 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     if (_styleReady) {
                       _map?.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible);
                     }
+                  },
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.key),
+                  title: Text(tr('Clé TomTom', 'TomTom key')),
+                  subtitle: Text(Config.tomtomKey.isEmpty
+                      ? tr('Aucune : pas de trafic en direct', 'None: no live traffic')
+                      : tr('Enregistrée sur ce téléphone', 'Saved on this phone')),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await _editTomtomKey();
+                    if (ctx.mounted) setSheet(() {});
                   },
                 ),
               ],
@@ -1641,7 +1675,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           children: [
             MapLibreMap(
               key: ValueKey(
-                _night,
+                (_night, _mapRevision),
               ), // reload the style when switching day/night
               styleString: Demo.enabled
                   ? Demo.style(_night)
@@ -1808,6 +1842,15 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ],
             ),
           ),
+          if (!Demo.enabled && Config.tomtomKey.isEmpty && _destination == null && _results.isEmpty)
+            Card(
+              margin: const EdgeInsets.only(top: 8),
+              child: ListTile(
+                leading: const Icon(Icons.key),
+                title: Text(tr('Ajoute ta clé TomTom pour avoir le trafic', 'Add your TomTom key to get live traffic')),
+                onTap: _editTomtomKey,
+              ),
+            ),
           if (_trafficRefusal != null && _trafficLayer && _destination == null && _results.isEmpty)
             Card(
               margin: const EdgeInsets.only(top: 8),

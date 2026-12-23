@@ -30,16 +30,7 @@ jobs:
             "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git log -1 --format='%H %s'
 
-      - name: Check TomTom key
-        env:
-          TOMTOM_KEY: ${{ secrets.TOMTOMSECRET || secrets.TOMTOM_KEY }}
-        run: |
-          if [ -z "$TOMTOM_KEY" ]; then
-            echo "::error::Missing TOMTOMSECRET repository secret"
-            exit 1
-          fi
-
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -72,7 +63,7 @@ jobs:
           sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
           xcodebuild -version
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -100,9 +91,8 @@ jobs:
           fi
 
       - name: Build iOS (no codesign)
-        env:
-          TOMTOM_KEY: ${{ secrets.TOMTOMSECRET || secrets.TOMTOM_KEY }}
-        run: flutter build ios --release --no-codesign --dart-define=TOMTOM_KEY="$TOMTOM_KEY"
+        # No key here: the .ipa is public, and a compiled key can be read from it.
+        run: flutter build ios --release --no-codesign
 
       # On-device routing engine: graph published by the "Routing tiles"
       # workflow. Without it the app simply routes with TomTom.
@@ -123,13 +113,13 @@ jobs:
           cp -R build/ios/iphoneos/Runner.app Payload/
           zip -qr GPS_LZRS.ipa Payload
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GPS_LZRS-ipa
           path: GPS_LZRS.ipa
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }}
