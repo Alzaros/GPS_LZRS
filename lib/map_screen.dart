@@ -376,20 +376,34 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       // No traffic tiles in the preview (no key, no network): the Bordeaux
       // streets shipped with the page instead.
       await _addDemoStreets(map);
-      await MapOverlays.addDangerZones(map);
-      await MapOverlays.addDemoTraffic(map, DemoRoads.loaded?.incidentsGeoJson() ?? const {'type': 'FeatureCollection', 'features': []});
-      await MapOverlays.setTrafficVisible(map, _trafficLayer, demo: true);
+      await _optional(() => MapOverlays.addDangerZones(map));
+      await _optional(() async {
+        await MapOverlays.addDemoTraffic(map, DemoRoads.loaded?.incidentsGeoJson() ?? const {'type': 'FeatureCollection', 'features': []});
+        await MapOverlays.setTrafficVisible(map, _trafficLayer, demo: true);
+      });
       await _addRouteLayers(map);
       _loadDangerLines(map);
       return;
     }
-    await MapOverlays.addDangerZones(map);
-    await MapOverlays.addTraffic(map, night: _night);
-    await MapOverlays.setTrafficVisible(map, _trafficLayer);
+    await _optional(() => MapOverlays.addDangerZones(map));
+    await _optional(() async {
+      await MapOverlays.addTraffic(map, night: _night);
+      await MapOverlays.setTrafficVisible(map, _trafficLayer);
+    });
 
     await _addRouteLayers(map);
     _loadDangerLines(map);
     _checkTraffic();
+  }
+
+  /// Draws something the map can do without: its failure must not stop the
+  /// route line from being drawn.
+  Future<void> _optional(Future<void> Function() draw) async {
+    try {
+      await draw();
+    } catch (e) {
+      debugPrint('Map overlay: $e');
+    }
   }
 
   /// Danger zones without a trip.
@@ -397,7 +411,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final zones = await DangerLines.load();
     // The map may have been rebuilt meanwhile (day/night switch).
     if (!mounted || !identical(map, _map) || !_styleReady) return;
-    await MapOverlays.setDangerZones(map, zones);
+    await _optional(() => MapOverlays.setDangerZones(map, zones));
   }
 
   /// Hidden once a route is shown: it has its own zones, and two different
@@ -602,7 +616,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       final others = plan == null || _navigating
           ? const <RouteResult>[]
           : plan.options.where((o) => !identical(o, r)).toList();
-      await map.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible);
+      await _optional(() => map.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible));
       await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     }
     if (r == null || r.points.length < 2) {
