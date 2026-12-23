@@ -93,4 +93,6 @@ class SettingsStore {
 
   Future<bool> trafficLayer() async => (await _p).getBool('traffic_layer') ?? true;
   Future<void> setTrafficLayer(bool v) async => (await _p).setBool('traffic_layer', v);
+  Future<bool> dangerLayer() async => (await _p).getBool('danger_layer') ?? true;
+  Future<void> setDangerLayer(bool v) async => (await _p).setBool('danger_layer', v);
 }

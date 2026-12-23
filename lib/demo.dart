@@ -174,9 +174,12 @@ class Demo {
     );
   }
 
-  /// One danger zone a third of the way, to see the banner.
-  static List<DangerZone> zones(RouteResult r) =>
-      [DangerZone(r.lengthMeters * 0.33, r.lengthMeters * 0.33 + 400)];
+  /// One danger zone, to see the banner: over the start of the jam when the
+  /// route has one (to see both together), else a third of the way.
+  static List<DangerZone> zones(RouteResult r) {
+    final start = r.traffic.isEmpty ? r.lengthMeters * 0.33 : math.max(0.0, r.traffic.first.startMeters - 200);
+    return [DangerZone(start, math.min(r.lengthMeters, start + 400))];
+  }
 }
 
 /// Drives along a route at [Demo.speedMs].
