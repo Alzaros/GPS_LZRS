@@ -21,6 +21,7 @@ import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
 import 'services/routing.dart';
 import 'services/alert_sound.dart';
+import 'services/danger_lines.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
 import 'services/signals.dart';
@@ -375,33 +376,33 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       // No traffic tiles in the preview (no key, no network): the Bordeaux
       // streets shipped with the page instead.
       await _addDemoStreets(map);
-      await MapOverlays.addDangerAreas(map, night: _night);
+      await MapOverlays.addDangerZones(map);
       await MapOverlays.addDemoTraffic(map, DemoRoads.loaded?.incidentsGeoJson() ?? const {'type': 'FeatureCollection', 'features': []});
       await MapOverlays.setTrafficVisible(map, _trafficLayer, demo: true);
       await _addRouteLayers(map);
-      _loadDangerAreas(map);
+      _loadDangerLines(map);
       return;
     }
-    await MapOverlays.addDangerAreas(map, night: _night);
+    await MapOverlays.addDangerZones(map);
     await MapOverlays.addTraffic(map, night: _night);
     await MapOverlays.setTrafficVisible(map, _trafficLayer);
 
     await _addRouteLayers(map);
-    _loadDangerAreas(map);
+    _loadDangerLines(map);
     _checkTraffic();
   }
 
-  /// Danger zones around, without a trip (camera list may download once).
-  Future<void> _loadDangerAreas(MapLibreMapController map) async {
-    final areas = Demo.enabled ? DangerZoneService.areasFrom(Demo.cameras) : await _dangerZones.areas();
+  /// Danger zones without a trip.
+  Future<void> _loadDangerLines(MapLibreMapController map) async {
+    final zones = await DangerLines.load();
     // The map may have been rebuilt meanwhile (day/night switch).
     if (!mounted || !identical(map, _map) || !_styleReady) return;
-    await MapOverlays.setDangerAreas(map, areas);
+    await MapOverlays.setDangerZones(map, zones);
   }
 
   /// Hidden once a route is shown: it has its own zones, and two different
-  /// shapes for one camera would narrow down where it is.
-  bool get _dangerAreasVisible => _dangerLayer && _plan == null;
+  /// zones for one camera would narrow down where it is.
+  bool get _dangerLinesVisible => _dangerLayer && _plan == null;
 
   /// Says so when TomTom refuses the map's traffic, instead of an empty map.
   Future<void> _checkTraffic() async {
@@ -601,7 +602,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       final others = plan == null || _navigating
           ? const <RouteResult>[]
           : plan.options.where((o) => !identical(o, r)).toList();
-      await map.setLayerVisibility(MapOverlays.dangerLayer, _dangerAreasVisible);
+      await map.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible);
       await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     }
     if (r == null || r.points.length < 2) {
@@ -1597,7 +1598,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     update(() => _dangerLayer = v);
                     _settings.setDangerLayer(v);
                     if (_styleReady) {
-                      _map?.setLayerVisibility(MapOverlays.dangerLayer, _dangerAreasVisible);
+                      _map?.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible);
                     }
                   },
                 ),

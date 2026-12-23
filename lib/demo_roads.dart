@@ -113,7 +113,7 @@ class DemoRoads {
   /// (category 6 jam, 8 road closed), to see them without a trip.
   Map<String, dynamic> incidentsGeoJson() {
     const incidents = {
-      'Boulevard du Président Wilson': (6, 2),
+      'Boulevard Pierre 1er': (6, 2), // crosses a real danger zone,
       'Cours Victor Hugo': (6, 1),
       'Quai des Chartrons': (6, 3),
       "Cours d'Albret": (8, 4),

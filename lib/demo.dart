@@ -174,14 +174,6 @@ class Demo {
     );
   }
 
-  /// Invented cameras, to see danger areas without a trip. The first one is
-  /// on the simulated jam, to see both on top of each other.
-  static const cameras = [
-    Camera(LatLon(44.8495, -0.5972), DangerZoneService.baseTolerance, 300),
-    Camera(LatLon(44.8300, -0.5719), DangerZoneService.baseTolerance, 300),
-    Camera(LatLon(44.8800, -0.5400), DangerZoneService.baseTolerance, 2000),
-  ];
-
   /// One danger zone, to see the banner: over the start of the jam when the
   /// route has one (to see both together), else a third of the way.
   static List<DangerZone> zones(RouteResult r) {

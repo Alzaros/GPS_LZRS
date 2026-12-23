@@ -1,17 +1,15 @@
-import 'dart:math' as math;
-
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import 'config.dart';
-import 'services/danger_zones.dart';
+import 'geo.dart';
 
-/// What the map shows without any trip: danger areas at the bottom, then
+/// What the map shows without any trip: danger zones at the bottom, then
 /// jams and closed roads. Routes are drawn above all of it.
 class MapOverlays {
   MapOverlays._();
 
-  static const _dangerSource = 'danger-areas';
-  static const dangerLayer = 'danger-areas-layer';
+  static const _dangerSource = 'danger-zones';
+  static const dangerLayer = 'danger-zones-layer';
   static const _flowLayer = 'traffic-layer';
 
   /// TomTom's documentation gives both spellings; an absent layer is ignored.
@@ -22,54 +20,42 @@ class MapOverlays {
 
   static const Map<String, dynamic> _empty = {'type': 'FeatureCollection', 'features': <dynamic>[]};
 
-  // ---------------------------------------------------------- danger areas
+  // ---------------------------------------------------------- danger zones
 
-  static Future<void> addDangerAreas(MapLibreMapController map, {required bool night}) async {
-    final purple = night ? '#CE93D8' : '#8E24AA'; // readable on the dark map
+  static Future<void> addDangerZones(MapLibreMapController map) async {
     await map.addGeoJsonSource(_dangerSource, _empty);
-    await map.addCircleLayer(
+    await map.addLineLayer(
       _dangerSource,
       dangerLayer,
-      CircleLayerProperties(
-        // `r` is the radius in pixels at zoom 0: it doubles at each zoom, so
-        // the area keeps its real size on the ground.
-        circleRadius: const [
-          'interpolate', ['exponential', 2], ['zoom'],
-          0, ['get', 'r'],
-          22, ['*', ['get', 'r'], 4194304],
-        ],
-        circleColor: purple,
-        circleOpacity: 0.22,
-        circleStrokeColor: purple,
-        circleStrokeWidth: 1.5,
-        circleStrokeOpacity: 0.6,
-        circlePitchAlignment: 'map',
+      const LineLayerProperties(
+        lineColor: '#8E24AA',
+        // Always wider than a jam or a closed road, which are drawn above.
+        lineWidth: ['interpolate', ['linear'], ['zoom'], 8, 5, 16, 14],
+        lineCap: 'round',
+        lineJoin: 'round',
       ),
-      minzoom: 9,
+      minzoom: 8,
       enableInteraction: false,
     );
   }
 
-  static Future<void> setDangerAreas(MapLibreMapController map, List<DangerArea> areas) =>
-      map.setGeoJsonSource(_dangerSource, dangerGeoJson(areas));
-
-  static Map<String, dynamic> dangerGeoJson(List<DangerArea> areas) => {
+  static Future<void> setDangerZones(MapLibreMapController map, List<List<LatLon>> zones) =>
+      map.setGeoJsonSource(_dangerSource, {
         'type': 'FeatureCollection',
         'features': [
-          for (final a in areas)
+          for (final z in zones)
             {
               'type': 'Feature',
-              'properties': {
-                // 512-pixel tiles: 78,271.5 m per pixel at zoom 0 on the equator.
-                'r': a.radiusMeters / (78271.517 * math.cos(a.center.lat * math.pi / 180)),
-              },
+              'properties': <String, dynamic>{},
               'geometry': {
-                'type': 'Point',
-                'coordinates': [a.center.lon, a.center.lat],
+                'type': 'LineString',
+                'coordinates': [
+                  for (final p in z) [p.lon, p.lat],
+                ],
               },
             },
         ],
-      };
+      });
 
   // --------------------------------------------------- jams, closed roads
 

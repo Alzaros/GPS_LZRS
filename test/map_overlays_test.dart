@@ -1,45 +1,29 @@
-import 'dart:math' as math;
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gps_lzrs/geo.dart';
-import 'package:gps_lzrs/map_overlays.dart';
-import 'package:gps_lzrs/services/danger_zones.dart';
+import 'package:gps_lzrs/services/danger_lines.dart';
 import 'package:gps_lzrs/services/traffic_jams.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
-  test('zone length comes from the speed limit of the official list', () {
-    final cams = DangerZoneService.parseCameras(
-        'Numéro de radar;Type de radar;Date de mise en service;VMA ;Latitude; Longitude\r\n'
-        '1;ETF;x;130;+45.36100;+4.25260\r\n'
-        '2;ETT;x;80;+45.36100;+4.25260\r\n'
-        '3;ETF;x;50;+45.36100;+4.25260\r\n'
-        '4;ETFR;x;NA;+45.36100;+4.25260\r\n'
-        '5;ETPN;x;NA;+45.36100;+4.25260\r\n');
-    expect([for (final c in cams) c.zoneMeters], [4000, 2000, 300, 300, 2000]);
+  test('danger lines: differences are added up, lon first', () {
+    final lines = DangerLines.parse({
+      'lines': [
+        [-57000, 4484000, 100, -50, -20, 10],
+      ],
+    });
+    expect([for (final p in lines.single) (p.lon, p.lat)], [(-0.57, 44.84), (-0.569, 44.8395), (-0.5692, 44.8396)]);
   });
 
-  test('a danger area contains its camera, is stable and not centred on it', () {
-    final cams = [
-      for (var i = 0; i < 200; i++) Camera(LatLon(44 + i * 0.01, -0.5 + i * 0.007), 50, i.isEven ? 300 : 4000),
-    ];
-    final areas = DangerZoneService.areasFrom(cams);
-    var total = 0.0;
-    for (var i = 0; i < cams.length; i++) {
-      final away = distanceMeters(cams[i].position, areas[i].center);
-      expect(away, lessThan(areas[i].radiusMeters));
-      total += away / areas[i].radiusMeters;
+  test('bundled danger lines have the legal lengths, never a short one', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final lines = await DangerLines.load();
+    expect(lines.length, greaterThan(3000));
+    for (final l in lines) {
+      final meters = cumulativeDistances(l).last;
+      expect(meters, inInclusiveRange(200, 4100), reason: '${l.first.lat}, ${l.first.lon}');
+      expect(l.first.lat, inInclusiveRange(41, 51.5));
     }
-    expect(total / cams.length, greaterThan(0.5));
-    expect(DangerZoneService.areasFrom(cams).first.center.lat, areas.first.center.lat);
-  });
-
-  test('area radius on screen matches the ground size', () {
-    final f = (MapOverlays.dangerGeoJson(const [DangerArea(LatLon(45, 0), 1000)])['features'] as List).single as Map;
-    final r = (f['properties'] as Map)['r'] as double;
-    // At zoom 12 and 45° north a pixel is about 13.5 m.
-    expect(r * math.pow(2, 12), closeTo(74, 1));
   });
 
   test('refused traffic tiles are reported with their code', () async {
