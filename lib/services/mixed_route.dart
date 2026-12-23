@@ -166,6 +166,10 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
       ...a.motorwayRanges,
       for (final r in b.motorwayRanges) (r.$1 + offset, r.$2 + offset),
     ],
+    tollRanges: [
+      ...a.tollRanges,
+      for (final r in b.tollRanges) (r.$1 + offset, r.$2 + offset),
+    ],
   )
     ..ownEngine = true
     ..liveTraffic = false

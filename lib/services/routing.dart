@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -10,7 +11,11 @@ import '../i18n.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
 import 'signals.dart';
+import 'tolls.dart';
 import 'traffic_jams.dart';
+import 'trip_value.dart';
+
+export 'trip_value.dart';
 
 /// A guidance instruction (for the arrow + distance banner).
 class Maneuver {
@@ -85,6 +90,12 @@ class RouteResult {
   /// Motorway stretches as [start, end] meters from the route start.
   final List<(double, double)> motorwayRanges;
 
+  /// Stretches where a toll is paid, as [start, end] meters.
+  final List<(double, double)> tollRanges;
+
+  /// Toll price for a car, null until computed.
+  TollCost? toll;
+
   /// Traffic lights / stop signs on the route (Rapide mode only, if known).
   ControlCount? controls;
 
@@ -114,6 +125,7 @@ class RouteResult {
     required this.traffic,
     this.speedLimits = const [],
     this.motorwayRanges = const [],
+    this.tollRanges = const [],
     List<double>? cumulated,
   }) : cumulated = cumulated ?? cumulativeDistances(points);
 
@@ -188,6 +200,12 @@ class RoutingService {
   static const normalMaxRatio = 1.15;
 
   final http.Client _client;
+  final TollSaverService _tolls;
+
+  /// Whether toll prices weigh in the plan being computed.
+  bool _tollAware = false;
+
+  int _cost(RouteResult r) => driveCost(r, tollAware: _tollAware);
 
   /// Car's direction in degrees for the plan being computed, or null.
   double? _heading;
@@ -214,11 +232,13 @@ class RoutingService {
   final SignalsService? _signals;
   final OfflineRouter? _offline;
   final TrafficJamsService? _jams;
-  RoutingService([http.Client? client, SignalsService? signals, OfflineRouter? offline, TrafficJamsService? jams])
+  RoutingService([http.Client? client, SignalsService? signals, OfflineRouter? offline, TrafficJamsService? jams,
+      TollSaverService? tolls])
       : _client = client ?? http.Client(),
         _signals = signals,
         _offline = offline,
-        _jams = jams;
+        _jams = jams,
+        _tolls = tolls ?? TollSaverService();
 
   /// The three modes at once, before departure: 3 routes per mode (9 in
   /// all), so switching mode is instant. Each mode uses its own [avoidFor]
@@ -230,13 +250,19 @@ class RoutingService {
     required RouteMode mode,
     required int maxDetourMinutes,
     required RouteAvoid Function(RouteMode) avoidFor,
+    bool tollAware = false,
   }) async {
     final errors = <RouteMode, Object>{};
     final plans = await Future.wait([
       for (final m in RouteMode.values)
         // A separate service per mode: plan() keeps per-request state.
-        RoutingService(_client, _signals, _offline, _jams)
-            .plan(from, to, mode: m, maxDetourMinutes: maxDetourMinutes, alternatives: true, avoid: avoidFor(m))
+        RoutingService(_client, _signals, _offline, _jams, _tolls)
+            .plan(from, to,
+                mode: m,
+                maxDetourMinutes: maxDetourMinutes,
+                alternatives: true,
+                avoid: avoidFor(m),
+                tollAware: tollAware)
             .then<RoutePlan?>((p) => p, onError: (Object e) {
           errors[m] = e;
           return null;
@@ -250,7 +276,8 @@ class RoutingService {
     final fast = out[RouteMode.fast], normal = out[RouteMode.normal];
     if (fast != null && normal != null) {
       out[RouteMode.fast] =
-          neverSlowerThan(fast, normal, sameRules: avoidFor(RouteMode.fast) == avoidFor(RouteMode.normal));
+          neverSlowerThan(fast, normal,
+              sameRules: avoidFor(RouteMode.fast) == avoidFor(RouteMode.normal), tollAware: tollAware);
     }
     return separateModes(out);
   }
@@ -269,6 +296,9 @@ class RoutingService {
   ///
   /// While driving, [heading] is the car's direction in degrees, and
   /// [arriveWithinSeconds] what is left of Chill's time allowance.
+  ///
+  /// With [tollAware], Rapide weighs toll prices against time (see
+  /// [driveCost]) and also looks for routes with less or no toll.
   Future<RoutePlan> plan(
     LatLon from,
     LatLon to, {
@@ -278,9 +308,11 @@ class RoutingService {
     RouteAvoid avoid = const RouteAvoid(),
     double? heading,
     int? arriveWithinSeconds,
+    bool tollAware = false,
   }) async {
     if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives, avoid: avoid);
     _avoid = avoid;
+    _tollAware = tollAware;
     _heading = heading;
     _arriveWithin = arriveWithinSeconds;
     _maxLength = null;
@@ -320,9 +352,14 @@ class RoutingService {
       return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
     }
     if (mode == RouteMode.fast) {
-      final routes = _withinCap(await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3));
+      final main = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3);
+      final routes = _withinCap([
+        ...main,
+        if (_tollAware && main.first.hasToll)
+          ...await _tryRoutes(from, to, label: 'Rapide', routeType: 'fastest', extraAvoid: ['tollRoads']),
+      ]);
       final best = await _pickFastest(routes);
-      return RoutePlan(best, best, _others(routes, best));
+      return RoutePlan(best, _quickest(routes), _others(routes, best));
     }
     if (maxDetourMinutes <= 0) {
       final routes = await _routes(from, to,
@@ -385,6 +422,8 @@ class RoutingService {
         final ownRaws = await _fastestRaws(engine, from, to, avoid, alternates: alternatives ? 2 : 0);
         final ownRaw = ownRaws.first;
         final ownAlternates = await Future.wait(ownRaws.skip(1).take(alternatives ? 3 : 0).map(_withTraffic));
+        final cheaper = _tollAware ? await _cheaperRaws(engine, from, to, ownRaw, avoid) : const <RouteResult>[];
+        final cheaperLive = await Future.wait(cheaper.map(_withTraffic));
         final results = await Future.wait([
           _withTraffic(ownRaw),
           _avoidingJams(engine, from, to, ownRaw, EngineProfile.fastest.withAvoid(avoid)),
@@ -396,15 +435,43 @@ class RoutingService {
           results[0] as RouteResult,
           if (results[1] != null) results[1] as RouteResult,
           ...ownAlternates,
+          ...cheaperLive,
           ...?(results[2] as List<RouteResult>?),
         ];
         final pool = _withinCap(candidates);
         final best = await _pickFastest(pool);
-        return RoutePlan(best, best, _others(pool, best));
+        return RoutePlan(best, _quickest(pool), _others(pool, best));
 
       case RouteMode.chill:
         return _planChill(engine, from, to, maxDetourMinutes, alternatives, avoid);
     }
+  }
+
+  /// The quickest of [routes], live times first: the reference shown next to
+  /// a slower but cheaper choice.
+  RouteResult _quickest(List<RouteResult> routes) {
+    final live = routes.where((r) => r.liveTraffic).toList();
+    return (live.isEmpty ? routes : live).reduce((a, b) => b.travelTimeSeconds < a.travelTimeSeconds ? b : a);
+  }
+
+  /// Up to two routes paying less toll than [fastRaw] that may be better
+  /// value: without any toll, or leaving the toll road out at the start or
+  /// at the end of its toll part. Ranked at legal speeds, live time decides
+  /// later.
+  Future<List<RouteResult>> _cheaperRaws(
+      OfflineRouter engine, LatLon from, LatLon to, RouteResult fastRaw, RouteAvoid avoid) async {
+    if ((fastRaw.toll?.euros ?? 0) < 1) return const [];
+    final profile = EngineProfile.fastestNeutral.withAvoid(avoid);
+    final found = [...await _tryEngineAll(engine, from, to, profile.withAvoid(avoid.copyWith(tolls: true)))];
+    for (final points in partialTollExclusions(fastRaw)) {
+      found.addAll(await _tryEngineAll(engine, from, to, profile, avoid: points));
+    }
+    final limit = _cost(fastRaw) + 600; // traffic may still change the order
+    final cheaper = found
+        .where((r) => extraToll(fastRaw, r) < 0 && _cost(r) <= limit)
+        .toList()
+      ..sort((a, b) => _cost(a).compareTo(_cost(b)));
+    return distinctRoutes(cheaper).take(2).toList();
   }
 
   /// Our fastest routes, quickest first. `use_highways: 1` favours
@@ -585,6 +652,102 @@ class RoutingService {
     return r.liveTraffic ? (r..ownEngine = own) : null;
   }
 
+  /// While driving: [current] with small detours around its worst jams, the
+  /// rest of the trip unchanged. Each jam is cut out between a point before
+  /// it and a point after it, our engine finds the way in between, and the
+  /// live time decides. The next jam is then looked for on the improved
+  /// route, so two close jams can end up with one detour.
+  ///
+  /// Null when nothing is better, without our engine or outside its region.
+  Future<RouteResult?> localDetour(RouteResult current, RouteMode mode,
+      {RouteAvoid avoid = const RouteAvoid(), bool tollAware = false}) async {
+    final engine = _offline;
+    if (Demo.enabled || engine == null || !current.liveTraffic || !await engine.isAvailable()) return null;
+    _tollAware = tollAware;
+    final profile = switch (mode) {
+      RouteMode.fast => EngineProfile.fastestNeutral.withAvoid(avoid),
+      RouteMode.normal => EngineProfile.normal.withAvoid(avoid),
+      RouteMode.chill => EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
+    };
+    var best = current;
+    final tried = <LatLon>[];
+    for (var i = 0; i < 3; i++) {
+      final jam = _worstJam(best, tried);
+      if (jam == null) break;
+      tried.add(sliceLine(best.points, best.cumulated, jam.startMeters, best.cumulated.last).first);
+      final raw = await _around(engine, best, jam, profile);
+      if (raw == null || !isSmallChange(current, raw)) continue;
+      final live = await _withTraffic(raw);
+      if (live.liveTraffic && _cost(best) - _cost(live) >= 60) best = live;
+    }
+    return identical(best, current) ? null : best;
+  }
+
+  /// The closed road or longest wait on [route], jams at [tried] left out.
+  TrafficSection? _worstJam(RouteResult route, List<LatLon> tried) {
+    TrafficSection? worst;
+    for (final t in route.traffic) {
+      final end = t.endMeters;
+      final closed = t.kind == 'ROAD_CLOSURE';
+      if (end == null || end <= t.startMeters || (!closed && t.delaySeconds < 60)) continue;
+      final part = sliceLine(route.points, route.cumulated, t.startMeters, end);
+      if (part.length < 2 || tried.any((p) => projectOnPolyline(p, part).distanceToLine < 200)) continue;
+      if (worst == null || closed || (worst.kind != 'ROAD_CLOSURE' && t.delaySeconds > worst.delaySeconds)) worst = t;
+    }
+    return worst;
+  }
+
+  /// Distances before and after a jam where the detour may start and end:
+  /// next street in town, next exits on a motorway.
+  static const _detourMargins = [500.0, 2000.0, 6000.0, 15000.0, 30000.0];
+
+  /// [route] with the way around [jam] that costs the least at legal speeds,
+  /// or null when every way costs more than the wait itself.
+  Future<RouteResult?> _around(
+      OfflineRouter engine, RouteResult route, TrafficSection jam, EngineProfile profile) async {
+    final total = route.cumulated.last;
+    final jamEnd = jam.endMeters!;
+    final inJam = sliceLine(route.points, route.cumulated, jam.startMeters, jamEnd);
+    RouteResult? best;
+    var bestExtra = jam.kind == 'ROAD_CLOSURE' ? 1 << 30 : 2 * jam.delaySeconds;
+    double? lastStart, lastEnd;
+    for (final margin in _detourMargins) {
+      final start = (jam.startMeters - margin).clamp(0.0, total).toDouble();
+      final end = (jamEnd + margin).clamp(0.0, total).toDouble();
+      if (start == lastStart && end == lastEnd) break;
+      lastStart = start;
+      lastEnd = end;
+      final window = sliceRoute(route, start, end);
+      if (window == null) continue;
+      final a = window.points.first, b = window.points.last;
+      final blocked = spacedPoints(inJam, maxPoints: 50)
+          .where((p) => distanceMeters(p, a) > 150 && distanceMeters(p, b) > 150)
+          .toList();
+      if (blocked.isEmpty) continue;
+      try {
+        final heading = bearingDegrees(a, window.points[1]);
+        final usual = (await engine.routes(a, b, profile, heading: heading, attributes: false)).first;
+        final detour = (await engine.routes(a, b, profile, avoid: blocked, heading: heading)).first;
+        await Future.wait([_tolls.price(detour), _tolls.price(window)]);
+        final extra = detour.travelTimeSeconds -
+            usual.travelTimeSeconds +
+            (_tollAware ? (extraToll(window, detour) * secondsPerEuro).round() : 0);
+        if (extra >= bestExtra) continue;
+        final before = start > 0 ? sliceRoute(route, 0, start) : null;
+        final after = end < total ? sliceRoute(route, end, total) : null;
+        if (before != null && turnsBack(before, detour)) continue;
+        if (after != null && turnsBack(detour, after)) continue;
+        var joined = before == null ? detour : joinRoutes(before, detour);
+        if (after != null) joined = joinRoutes(joined, after);
+        best = joined;
+        bestExtra = extra;
+      } on OfflineUnavailable {
+        continue; // no way around that close to the jam
+      }
+    }
+    return best;
+  }
+
   /// [raw] with live traffic, or its jam-avoiding variant when that one is
   /// better by [jamAwareSeconds].
   Future<RouteResult> _bypassJams(
@@ -602,7 +765,7 @@ class RoutingService {
   }
 
   RouteResult _better(RouteResult main, RouteResult? detour) =>
-      detour != null && _fits(detour) && jamAwareSeconds(detour) < jamAwareSeconds(main) ? detour : main;
+      detour != null && _fits(detour) && _cost(detour) < _cost(main) ? detour : main;
 
   /// Our route again with the same [profile], with the streets that TomTom
   /// reports as jammed or closed along [main] left out, so small empty
@@ -624,9 +787,12 @@ class RoutingService {
     }
   }
 
-  Future<List<RouteResult>> _tryEngineAll(OfflineRouter engine, LatLon from, LatLon to, EngineProfile p) async {
+  Future<List<RouteResult>> _tryEngineAll(OfflineRouter engine, LatLon from, LatLon to, EngineProfile p,
+      {List<LatLon> avoid = const []}) async {
     try {
-      return await engine.routes(from, to, p, heading: _heading);
+      final routes = await engine.routes(from, to, p, avoid: avoid, heading: _heading);
+      await Future.wait(routes.map(_tolls.price));
+      return routes;
     } on OfflineUnavailable {
       return const [];
     }
@@ -645,6 +811,7 @@ class RoutingService {
   /// reconstruction from supporting points). Without a key or a connection,
   /// [own] is returned unchanged with legal-speed times.
   Future<RouteResult> _withTraffic(RouteResult own) async {
+    await _tolls.price(own);
     own.ownEngine = true;
     own.liveTraffic = false;
     if (Config.tomtomKey.isEmpty) {
@@ -660,7 +827,9 @@ class RoutingService {
             'vs ${(own.lengthMeters / 1000).toStringAsFixed(1)} km';
         return own;
       }
-      final out = r.speedLimits.isEmpty && own.speedLimits.isNotEmpty
+      final keepLimits = r.speedLimits.isEmpty && own.speedLimits.isNotEmpty;
+      final keepTolls = r.tollRanges.isEmpty && own.tollRanges.isNotEmpty;
+      final out = keepLimits || keepTolls
           ? RouteResult(
               label: r.label,
               points: r.points,
@@ -668,13 +837,20 @@ class RoutingService {
               trafficDelaySeconds: r.trafficDelaySeconds,
               lengthMeters: r.lengthMeters,
               motorwayMeters: r.motorwayMeters,
-              hasToll: r.hasToll,
+              hasToll: r.hasToll || keepTolls,
               maneuvers: r.maneuvers.isEmpty ? own.maneuvers : r.maneuvers,
               traffic: r.traffic,
-              speedLimits: own.speedLimits,
+              speedLimits: keepLimits ? own.speedLimits : r.speedLimits,
               motorwayRanges: r.motorwayRanges,
+              tollRanges: keepTolls ? own.tollRanges : r.tollRanges,
             )
           : r;
+      // Same roads, same price: it is already known.
+      if (own.hasToll) {
+        out.toll = own.toll;
+      } else {
+        await _tolls.price(out);
+      }
       return out
         ..ownEngine = true
         ..liveTraffic = true
@@ -717,15 +893,15 @@ class RoutingService {
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
   }
 
-  /// Rapide mode: compares alternatives on live travel time (minutes in
-  /// jams counted double, see [jamAwareSeconds]) plus a small
+  /// Rapide mode: compares alternatives on [driveCost] (live time, jams
+  /// counted double, toll price when it matters) plus a small
   /// penalty per traffic light and stop sign, so a route that is 1 min
   /// shorter on paper but crosses many lights loses to a smoother one.
   Future<RouteResult> _pickFastest(List<RouteResult> all) async {
     // A legal-speed time (no traffic) would beat any jammed live time unfairly.
     final live = all.where((r) => r.liveTraffic).toList();
     final routes = live.isEmpty ? all : live;
-    routes.sort((a, b) => jamAwareSeconds(a).compareTo(jamAwareSeconds(b)));
+    routes.sort((a, b) => _cost(a).compareTo(_cost(b)));
     final signals = _signals;
     if (signals == null || routes.length < 2) return routes.first;
     List<ControlCount>? counts;
@@ -738,7 +914,7 @@ class RoutingService {
     for (var i = 0; i < routes.length; i++) {
       routes[i].controls = counts[i];
     }
-    int score(RouteResult r) => jamAwareSeconds(r) + (r.controls?.penaltySeconds ?? 0);
+    int score(RouteResult r) => _cost(r) + (r.controls?.penaltySeconds ?? 0);
     return (routes..sort((a, b) => score(a).compareTo(score(b)))).first;
   }
 
@@ -799,7 +975,9 @@ class RoutingService {
     if (res.statusCode != 200) {
       throw RoutingException(tr('Calcul impossible (${res.statusCode}).', 'Route calculation failed (${res.statusCode}).'));
     }
-    return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, label);
+    final parsed = _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, label);
+    await Future.wait(parsed.map(_tolls.price));
+    return parsed;
   }
 
   List<RouteResult> _parse(Map<String, dynamic> json, String label) {
@@ -827,6 +1005,7 @@ class RoutingService {
     final traffic = <TrafficSection>[];
     final speedLimits = <SpeedLimitSection>[];
     final motorwayRanges = <(double, double)>[];
+    final tollRanges = <(double, double)>[];
     for (final s in (route['sections'] as List? ?? const [])) {
       final m = s as Map<String, dynamic>;
       final type = (m['sectionType'] as String? ?? '').toUpperCase();
@@ -839,6 +1018,7 @@ class RoutingService {
         case 'TOLL_ROAD':
         case 'TOLL':
           hasToll = true;
+          tollRanges.add((at(start), at(end)));
         case 'TRAFFIC':
           traffic.add(TrafficSection(
             at(start),
@@ -876,15 +1056,11 @@ class RoutingService {
       traffic: traffic,
       speedLimits: speedLimits,
       motorwayRanges: motorwayRanges,
+      tollRanges: tollRanges,
       cumulated: cumulated,
     );
   }
 }
-
-/// Travel time where every minute stuck in traffic counts double: Alban
-/// would rather drive 10 more minutes on empty small roads than wait 10
-/// minutes in a jam.
-int jamAwareSeconds(RouteResult r) => r.travelTimeSeconds + r.trafficDelaySeconds;
 
 /// Chill: what one km on a motorway / trunk / A.. / N.. road "costs" in
 /// seconds. A départementale wins when it loses less than this per km of
@@ -898,10 +1074,11 @@ int chillScore(RouteResult r) =>
     jamAwareSeconds(r) + ((r.majorRoadMeters ?? r.motorwayMeters) / 1000 * bigRoadSecondsPerKm).round();
 
 /// True when [r] is a near copy of [k]: same length within 0.5% and same
-/// time within 2%.
+/// time within 2%, and the same toll.
 bool sameRoute(RouteResult k, RouteResult r) =>
     (k.lengthMeters - r.lengthMeters).abs() <= k.lengthMeters * 0.005 &&
-    (k.travelTimeSeconds - r.travelTimeSeconds).abs() <= k.travelTimeSeconds * 0.02;
+    (k.travelTimeSeconds - r.travelTimeSeconds).abs() <= k.travelTimeSeconds * 0.02 &&
+    (k.toll == null || r.toll == null || extraToll(k, r).abs() < 1);
 
 /// Drops routes that are near copies of an earlier one, to save TomTom
 /// requests.
@@ -923,17 +1100,18 @@ List<RouteResult> chillOrder(List<RouteResult> routes, int limitSeconds) {
   return [...inLimit, ...slower];
 }
 
-/// Rapide is never slower than Normal, except to avoid a jam: when a Normal
-/// choice is quicker than Rapide's and still ahead with jam minutes counted
-/// double, Rapide takes it. [sameRules]: both modes avoid the same roads.
-RoutePlan neverSlowerThan(RoutePlan fast, RoutePlan normal, {bool sameRules = true}) {
+/// Rapide is never slower than Normal, except to avoid a jam or, with
+/// [tollAware], a toll not worth its price: when a Normal choice is quicker
+/// than Rapide's and still ahead on [driveCost], Rapide takes it. [sameRules]: both modes avoid the same roads.
+RoutePlan neverSlowerThan(RoutePlan fast, RoutePlan normal, {bool sameRules = true, bool tollAware = false}) {
   if (!sameRules) return fast;
   final mine = fast.chosen;
+  int cost(RouteResult r) => driveCost(r, tollAware: tollAware);
   RouteResult? best;
   for (final r in normal.options) {
     if (r.liveTraffic != mine.liveTraffic || r.travelTimeSeconds >= mine.travelTimeSeconds) continue;
-    if (jamAwareSeconds(r) > jamAwareSeconds(mine)) continue; // mine avoids a jam
-    if (best == null || jamAwareSeconds(r) < jamAwareSeconds(best)) best = r;
+    if (cost(r) > cost(mine)) continue; // mine avoids a jam or a toll
+    if (best == null || cost(r) < cost(best)) best = r;
   }
   return best == null ? fast : RoutePlan(best, best, [mine, ...fast.alternatives]);
 }
@@ -977,68 +1155,85 @@ List<LatLon> thinPoints(List<LatLon> points, List<double> cumulated, {required i
 
 /// What is left of [route] from [along] meters: same roads, every offset
 /// shifted. Null when nothing is left.
-RouteResult? remainingRoute(RouteResult route, double along) {
+RouteResult? remainingRoute(RouteResult route, double along) => sliceRoute(route, along, double.infinity);
+
+/// Part of [route] between [start] and [end] meters, every offset shifted.
+/// Its time is a share of the whole. Null when it is empty.
+RouteResult? sliceRoute(RouteResult route, double start, double end) {
   final total = route.cumulated.last;
-  final from = along.clamp(0.0, total).toDouble();
-  final points = sliceLine(route.points, route.cumulated, from, total);
+  final from = start.clamp(0.0, total).toDouble(), to = end.clamp(0.0, total).toDouble();
+  final points = sliceLine(route.points, route.cumulated, from, to);
   if (points.length < 2) return null;
-  final share = total == 0 ? 0.0 : (total - from) / total;
-  double shift(double m) => (m - from).clamp(0.0, total).toDouble();
-  final motorways = [
-    for (final r in route.motorwayRanges)
-      if (r.$2 > from) (shift(r.$1), shift(r.$2)),
-  ];
+  final share = total == 0 ? 0.0 : (to - from) / total;
+  double shift(double m) => (m - from).clamp(0.0, to - from).toDouble();
+  List<(double, double)> ranges(List<(double, double)> all) => [
+        for (final r in all)
+          if (r.$2 > from && r.$1 < to) (shift(r.$1), shift(r.$2)),
+      ];
+  final motorways = ranges(route.motorwayRanges);
+  final tolls = ranges(route.tollRanges);
   return RouteResult(
     label: route.label,
     points: points,
     travelTimeSeconds: (route.travelTimeSeconds * share).round(),
     trafficDelaySeconds: route.trafficDelaySeconds,
-    lengthMeters: total - from,
+    lengthMeters: to - from,
     motorwayMeters: motorways.fold(0.0, (s, r) => s + r.$2 - r.$1),
-    hasToll: route.hasToll,
+    hasToll: route.tollRanges.isEmpty ? route.hasToll : tolls.isNotEmpty,
     maneuvers: [
       for (final m in route.maneuvers)
-        if (m.offsetMeters > from) Maneuver(shift(m.offsetMeters), m.maneuver, m.message),
+        if (m.offsetMeters > from && m.offsetMeters <= to) Maneuver(shift(m.offsetMeters), m.maneuver, m.message),
     ],
     traffic: [
       for (final t in route.traffic)
-        if ((t.endMeters ?? t.startMeters) > from)
+        if ((t.endMeters ?? t.startMeters) > from && t.startMeters < to)
           TrafficSection(shift(t.startMeters), t.delaySeconds, t.kind,
               t.endMeters == null ? null : shift(t.endMeters!)),
     ],
     speedLimits: [
       for (final l in route.speedLimits)
-        if (l.endMeters > from) SpeedLimitSection(shift(l.startMeters), shift(l.endMeters), l.kmh),
+        if (l.endMeters > from && l.startMeters < to) SpeedLimitSection(shift(l.startMeters), shift(l.endMeters), l.kmh),
     ],
     motorwayRanges: motorways,
+    tollRanges: tolls,
   )..majorRoadMeters = route.majorRoadMeters == null ? null : route.majorRoadMeters! * share;
 }
 
-/// True when [other] follows the same roads as [current] nearly all along.
-bool sameRoads(RouteResult current, RouteResult other) {
-  const step = 200.0;
-  var near = 0, count = 0;
+/// Points in the middle of the segments of [line], at least [spacing] meters
+/// apart, for the engine's list of streets to leave out.
+List<LatLon> spacedPoints(List<LatLon> line, {double spacing = 150, int maxPoints = 50}) {
+  final cumulated = cumulativeDistances(line);
+  final step = math.max(spacing, cumulated.last / maxPoints);
+  final out = <LatLon>[];
   var nextAt = 0.0;
-  for (var i = 0; i < other.points.length; i++) {
-    if (other.cumulated[i] < nextAt) continue;
-    nextAt = other.cumulated[i] + step;
-    count++;
-    if (projectOnPolyline(other.points[i], current.points).distanceToLine <= 40) near++;
+  for (var i = 1; i < line.length && out.length < maxPoints; i++) {
+    if (cumulated[i] < nextAt) continue;
+    final a = line[i - 1], b = line[i];
+    out.add(LatLon((a.lat + b.lat) / 2, (a.lon + b.lon) / 2));
+    nextAt = cumulated[i] + step;
   }
-  return count > 0 &&
-      near / count >= 0.97 &&
-      (current.lengthMeters - other.lengthMeters).abs() <= current.lengthMeters * 0.05 + 300;
+  return out;
 }
 
-/// While driving: whether [other] deserves to be offered instead of the rest
-/// of the [current] route. Both must carry live times: comparing with the
-/// time planned before a jam appeared would make every detour look slower.
-bool worthOffering(RouteResult current, RouteResult other) {
-  if (!current.liveTraffic || !other.liveTraffic || sameRoads(current, other)) return false;
-  final saving = current.travelTimeSeconds - other.travelTimeSeconds;
-  if (saving >= 60) return true;
-  // Alban would rather drive a little longer than wait in a jam.
-  return saving >= -600 &&
-      current.trafficDelaySeconds - other.trafficDelaySeconds >= 180 &&
-      jamAwareSeconds(current) - jamAwareSeconds(other) >= 180;
+/// Streets to leave out to pay only a part of the toll on [route]: the first
+/// quarter, half and three quarters of its toll roads, then the last ones.
+List<List<LatLon>> partialTollExclusions(RouteResult route) {
+  const spacing = 5000.0;
+  final points = <LatLon>[
+    for (final (start, end) in mergeRanges(route.tollRanges))
+      ...spacedPoints(sliceLine(route.points, route.cumulated, start, end), spacing: spacing),
+  ];
+  final n = points.length;
+  if (n < 4) return const [];
+  return [
+    for (final quarter in const [1, 2, 3]) ...[
+      _atMost50(points.sublist(0, n * quarter ~/ 4)),
+      _atMost50(points.sublist(n - n * quarter ~/ 4)),
+    ],
+  ];
 }
+
+/// Valhalla's limit on excluded places.
+List<LatLon> _atMost50(List<LatLon> points) => points.length <= 50
+    ? points
+    : [for (var i = 0; i < 50; i++) points[i * points.length ~/ 50]];

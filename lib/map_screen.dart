@@ -39,7 +39,7 @@ class MapScreen extends StatefulWidget {
 class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   final _jams = TrafficJamsService();
   late final _routing =
-      RoutingService(null, SignalsService(), Demo.enabled ? null : OfflineRouter(), _jams);
+      RoutingService(null, SignalsService(), Demo.enabled ? null : OfflineRouter(), _jams, _tollSaver);
   DemoDriver? _demoDriver;
   Timer? _demoTimer;
   final _geocoding = GeocodingService();
@@ -88,6 +88,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   int _detourMinutes = Config.defaultDetourMinutes;
   bool _trafficLayer = true;
   bool _dangerLayer = true;
+  bool _tollAware = true;
 
   /// HTTP code when TomTom refuses the traffic tiles of the map.
   int? _trafficRefusal;
@@ -210,6 +211,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final detour = await _settings.detourMinutes(Config.defaultDetourMinutes);
     final traffic = await _settings.trafficLayer();
     final danger = await _settings.dangerLayer();
+    final tollAware = await _settings.tollAware();
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final recent = await _recentStore.load();
@@ -219,6 +221,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _detourMinutes = detour;
       _trafficLayer = traffic;
       _dangerLayer = danger;
+      _tollAware = tollAware;
       _themeMode = themeMode;
       _favorites = favs;
       _recent = recent;
@@ -769,6 +772,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           maxDetourMinutes: _detourMinutes,
           avoid: _avoid,
           heading: _heading,
+          tollAware: _tollAware,
         );
       } else {
         // Before departure: 3 routes in each of the 3 modes.
@@ -779,6 +783,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           mode: mode,
           maxDetourMinutes: _detourMinutes,
           avoidFor: (m) => _avoids[m] ?? const RouteAvoid(),
+          tollAware: _tollAware,
         );
         if (!mounted || request != _routeRequest || _destination != to) return;
         _plans = plans;
@@ -986,7 +991,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Periodic traffic check: the current route first gets its live time
   /// again, same roads. Another route is searched only when a jam has
   /// appeared on ours, or every few minutes, and offered (accept / ignore)
-  /// when it beats that live time. The road never changes by itself.
+  /// when it is worth it (see [pickOffer]). The road never changes by itself.
   Future<void> _reroute({bool force = false}) async {
     if (_rerouting || !_navigating) return;
     // Preview: the simulated car follows its route; only a mode change reroutes.
@@ -1005,8 +1010,20 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         await _applyPlan(RoutePlan(live, before.fastest), keepAlerts: true);
         if (!mounted || !_navigating || !_shouldSearch(live)) return;
       }
-      final start = _position ?? from;
       final shown = _plan;
+      if (!force && current != null) {
+        // A small detour around the jams first: same trip, few requests.
+        final local = await _routing.localDetour(current, _mode, avoid: _avoid, tollAware: _tollAware);
+        if (!mounted || !_navigating || !identical(_plan, shown)) return;
+        final offer = local == null ? null : _pickOffer(current, [local]);
+        if (offer != null) {
+          _searchedAt = DateTime.now();
+          _searchedDelay = current.trafficDelaySeconds;
+          _offer(RoutePlan(offer, shown!.fastest));
+          return;
+        }
+      }
+      final start = _position ?? from;
       final latest = _latestArrival;
       final plan = await _routing.plan(
         start,
@@ -1018,6 +1035,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         arriveWithinSeconds: _mode == RouteMode.chill && latest != null
             ? math.max(0, latest.difference(DateTime.now()).inSeconds)
             : null,
+        tollAware: _tollAware,
       );
       if (!mounted || !_navigating) return;
       _searchedAt = DateTime.now();
@@ -1029,19 +1047,28 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         return;
       }
       _searchedDelay = current.trafficDelaySeconds;
-      if (!identical(_plan, shown) || !worthOffering(current, plan.chosen)) return;
-      _proposalTimer?.cancel();
-      setState(() => _proposal = plan);
-      _beep();
-      _proposalTimer = Timer(const Duration(seconds: 20), () {
-        if (mounted) setState(() => _proposal = null);
-      });
+      if (!identical(_plan, shown)) return;
+      // Rapide's other choices may be the small change its first one is not.
+      final offer = _pickOffer(current, [plan.chosen, if (_mode == RouteMode.fast) ...plan.alternatives]);
+      if (offer != null) _offer(RoutePlan(offer, plan.fastest));
     } catch (_) {
       // keep the current route when offline
     } finally {
       _rerouting = false;
       _offRouteCount = 0;
     }
+  }
+
+  RouteResult? _pickOffer(RouteResult current, List<RouteResult> candidates) =>
+      pickOffer(current, candidates, tripSeconds: _plannedSeconds, tollAware: _tollAware);
+
+  void _offer(RoutePlan plan) {
+    _proposalTimer?.cancel();
+    setState(() => _proposal = plan);
+    _beep();
+    _proposalTimer = Timer(const Duration(seconds: 20), () {
+      if (mounted) setState(() => _proposal = null);
+    });
   }
 
   /// Searching costs several TomTom requests: only when the jams on our
@@ -1394,6 +1421,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       ? '€${v.toStringAsFixed(2)}'
       : '${v.toStringAsFixed(2).replaceAll('.', ',')} €';
 
+  /// Toll price of [r], "≈" when a part of it is estimated, empty if unknown.
+  String _tollText(RouteResult r) {
+    final toll = r.toll;
+    if (toll == null || toll.euros <= 0) return '';
+    return '${toll.estimated ? '≈ ' : ''}${_euros(toll.euros)}';
+  }
+
   /// Suggestion card: "Économiser 3,40 € (+12 min)" with accept / ignore.
   Widget? _buildTollSaver() {
     final plan = _tollPlan;
@@ -1635,6 +1669,17 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     if (_styleReady) {
                       _map?.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible);
                     }
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(tr('Tenir compte du prix des péages', 'Take toll prices into account')),
+                  subtitle: Text(tr('Un péage doit faire gagner assez de temps : 1 € = ${secondsPerEuro ~/ 60} min',
+                      'A toll must save enough time: €1 = ${secondsPerEuro ~/ 60} min')),
+                  value: _tollAware,
+                  onChanged: (v) {
+                    update(() => _tollAware = v);
+                    _settings.setTollAware(v);
                   },
                 ),
                 ListTile(
@@ -2073,7 +2118,32 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   Widget _buildProposal(RoutePlan p) {
     final saving = _remainingSeconds() - p.chosen.travelTimeSeconds;
-    final jam = (_plan?.chosen.trafficDelaySeconds ?? 0) - p.chosen.trafficDelaySeconds;
+    final current = _plan?.chosen;
+    final jam = (current?.trafficDelaySeconds ?? 0) - p.chosen.trafficDelaySeconds;
+    final toll = current == null ? 0.0 : extraToll(current, p.chosen);
+    final about = (current?.toll?.estimated ?? false) || (p.chosen.toll?.estimated ?? false) ? '≈ ' : '';
+    final price = '$about${_euros(toll.abs())}';
+    final longer = formatDuration(math.max(0, -saving));
+    final String text;
+    if (saving >= 60) {
+      text = tr('Itinéraire plus rapide : ${formatDuration(saving)} de gagnées',
+              'Faster route: saves ${formatDuration(saving)}') +
+          (toll == 0
+              ? ''
+              : toll > 0
+                  ? tr(', $price de péage en plus', ', $price more toll')
+                  : tr(', $price de péage en moins', ', $price less toll'));
+    } else if (toll < 0 && jam < 180) {
+      text = tr('$price de péage en moins (+$longer de route)', '$price less toll (+$longer of driving)');
+    } else {
+      text = tr('Évite ${formatDuration(jam)} de bouchon (+$longer de route)',
+              'Avoids ${formatDuration(jam)} of traffic (+$longer of driving)') +
+          (toll == 0
+              ? ''
+              : toll > 0
+                  ? tr(', $price de péage en plus', ', $price more toll')
+                  : tr(', $price de péage en moins', ', $price less toll'));
+    }
     return _sheet(
       Row(
         children: [
@@ -2081,11 +2151,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              saving >= 60
-                  ? tr('Itinéraire plus rapide : ${formatDuration(saving)} de gagnées',
-                      'Faster route: saves ${formatDuration(saving)}')
-                  : tr('Évite ${formatDuration(jam)} de bouchon (+${formatDuration(math.max(0, -saving))} de route)',
-                      'Avoids ${formatDuration(jam)} of traffic (+${formatDuration(math.max(0, -saving))} of driving)'),
+              text,
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
           ),
@@ -2389,7 +2455,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 ),
               if (r.hasToll)
                 Chip(
-                  label: Text(tr('péage', 'toll')),
+                  label: Text('${tr('péage', 'toll')} ${_tollText(r)}'.trim()),
                   visualDensity: VisualDensity.compact,
                 ),
               if (r.controls != null)
@@ -2517,6 +2583,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                                 : '+${formatDuration(extra)}',
                         style: const TextStyle(fontSize: 12),
                       )),
+                      if (o.hasToll && (o.toll?.euros ?? 0) > 0)
+                        Opacity(opacity: 0.75, child: Text(_tollText(o), style: const TextStyle(fontSize: 12))),
                       if (motorway >= 5)
                         Opacity(opacity: 0.75, child: Text(
                           '$motorway % ${tr('autoroute', 'motorway')}',
