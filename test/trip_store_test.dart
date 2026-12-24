@@ -37,13 +37,25 @@ void main() {
     expect(back.destination.position.lat, 46.3237);
     expect(back.mode, RouteMode.chill);
     expect(back.avoids[RouteMode.chill], const RouteAvoid(tolls: true, ferries: true));
-    expect(back.avoids[RouteMode.fast], const RouteAvoid());
+    expect(back.avoids[RouteMode.normal], const RouteAvoid());
     expect(back.startedAt, trip().startedAt);
     expect(back.latestArrival, trip().latestArrival);
     expect(back.plannedSeconds, 7200);
     expect(back.tollPlan!.stops.single.name, 'Pons');
     expect(back.tollPlan!.saving, 3.5);
     expect(back.tollAlerted, {12});
+  });
+
+  test('a trip saved in the former Rapide mode keeps its ticks in Normal', () {
+    final json = trip().toJson();
+    json['mode'] = 'fast';
+    json['avoids'] = {
+      'fast': {'tolls': false, 'motorways': true, 'ferries': false},
+      'normal': {'tolls': false, 'motorways': false, 'ferries': false},
+    };
+    final back = SavedTrip.fromJson(json);
+    expect(back.mode, RouteMode.normal);
+    expect(back.avoids[RouteMode.normal], const RouteAvoid(motorways: true));
   });
 
   test('a finished trip is not offered', () async {

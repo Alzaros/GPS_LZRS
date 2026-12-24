@@ -91,7 +91,7 @@ void main() {
       expect(all[1].single.toll, isNull);
       expect((await engine.routes(from, to, EngineProfile.fastest)).single.toll, isNull);
       expect(calls, 1);
-      await engine.routes(from, to, EngineProfile.normal);
+      await engine.routes(from, to, EngineProfile.balanced);
       expect(calls, 2);
     });
 
@@ -118,7 +118,7 @@ void main() {
         maxDetourPercent: 40,
         avoidFor: (_) => const RouteAvoid(),
         onFirst: (p) => first = p);
-    expect(plans, hasLength(3));
+    expect(plans.keys, RouteMode.values);
     expect(identical(first!.chosen, plans[RouteMode.normal]!.chosen), isTrue);
   });
 

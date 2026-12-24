@@ -4,7 +4,7 @@ import '../geo.dart';
 import 'routing.dart';
 
 /// What a trip is worth to the driver: time, waiting in jams and toll money
-/// on one scale (seconds). Every threshold of Rapide and of the offers made
+/// on one scale (seconds). Every threshold of Normal and of the offers made
 /// while driving is in this file.
 
 /// 1 EUR of toll weighs as much as this many seconds of driving. Paying

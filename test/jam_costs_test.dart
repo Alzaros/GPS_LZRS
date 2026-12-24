@@ -137,11 +137,11 @@ void main() {
     expect(inside, hasLength(3));
   });
 
-  test('Rapide is computed with every jam of the area', () async {
+  test('Normal is computed with every jam of the area', () async {
     final engine = JamEngine();
     final client = tomtom();
     final plan = await RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client))
-        .plan(from, to, mode: RouteMode.fast, maxDetourPercent: 10);
+        .plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
     expect(plan.chosen.travelTimeSeconds, 720);
     final asked = engine.requests.singleWhere((r) => r.containsKey('linear_cost_factors'));
     expect(asked['linear_cost_factors'], hasLength(2));
@@ -152,7 +152,7 @@ void main() {
     final engine = JamEngine(refusedLat: 46.01);
     final client = tomtom();
     final plan = await RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client))
-        .plan(from, to, mode: RouteMode.fast, maxDetourPercent: 10);
+        .plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
     expect(plan.chosen.travelTimeSeconds, 720);
     expect(engine.requests.last['linear_cost_factors'], hasLength(1));
     expect(engine.requests.where((r) => r.containsKey('exclude_locations')), isEmpty);
@@ -162,7 +162,7 @@ void main() {
     final engine = JamEngine(refusedLat: 46.0);
     final client = tomtom();
     final plan = await RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client))
-        .plan(from, to, mode: RouteMode.fast, maxDetourPercent: 10);
+        .plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
     expect(plan.chosen.travelTimeSeconds, 720);
     expect(engine.requests.where((r) => r.containsKey('exclude_locations')), hasLength(1));
   }, skip: needsKey);

@@ -165,7 +165,7 @@ class TrafficJamsService {
   }
 }
 
-/// One route calculation (its three modes together): the jams asked for it,
+/// One route calculation (both modes together): the jams asked for it,
 /// dropped with it.
 class JamCalculation {
   final List<_CachedBox> _boxes = [];
