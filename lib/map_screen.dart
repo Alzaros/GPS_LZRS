@@ -446,7 +446,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     if (_navigating && still >= Config.breakAfter) {
       _latestArrival = _latestArrival?.add(still);
       // Nor is the time spent at a stop driving time.
-      if ([?_lastStopAt, ?_stops.firstOrNull?.position].any((s) => distanceMeters(s, _position!) < 500)) {
+      if (_nearStop(_position!, 500)) {
         _navStart = _navStart?.add(still);
       }
     }
@@ -896,6 +896,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Where the next stop is on [r], or infinity.
   double _nextStopMeters(RouteResult r) => r.nextStopMeters(_stops.length) ?? double.infinity;
 
+  /// Whether [car] is within [meters] of the last stop reached or the next one.
+  bool _nearStop(LatLon car, double meters) =>
+      [?_lastStopAt, ?_stops.firstOrNull?.position].any((s) => distanceMeters(s, car) < meters);
+
   void _checkStop(LatLon car, RouteResult route, GuidanceState g) {
     final at = route.nextStopMeters(_stops.length);
     if (at == null ||
@@ -951,9 +955,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _dropNext();
       _dropProposal();
       setState(() => _stops = [place, ...before]);
+      _replanAll = _stopRemoved = false; // all planned just now
       _latestArrival = _chillDeadline(plan);
       _forecastAgain(plan);
       await _applyPlan(plan);
+      await _computeTollPlan(); // a fare across the new stop does not exist
       _keepTrip();
     } catch (e) {
       if (mounted && identical(_nextDestination, place)) setState(() => _nextError = safeError(e));
@@ -1547,6 +1553,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// when it is worth it (see [pickOffer]). The road never changes by itself.
   Future<void> _reroute({bool force = false}) async {
     if (!_navigating) return;
+    // A new mode or a stop taken out that could not be planned: tried again.
+    if (_replanAll || _stopRemoved) force = true;
     if (_rerouting) {
       final now = _reroutingFor;
       if (force && (now == null || !now.force || now.mode != _mode)) _rerouteAgain = true;
@@ -1559,6 +1567,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final stops = _stops;
     _rerouting = true;
     _reroutingFor = (force: force, mode: _mode);
+    var applied = false;
     try {
       var current = _plan?.chosen;
       if (!force && current != null) {
@@ -1611,11 +1620,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           _latestArrival = _latestArrival?.subtract(Duration(seconds: math.max(0, saved)));
           _forecastAgain(plan);
         }
+        final tripChanged = _stopRemoved;
         _replanAll = _stopRemoved = false;
         if (_mode == RouteMode.chill) _latestArrival ??= _chillDeadline(plan);
         _searchedDelay = plan.chosen.trafficDelaySeconds;
         _dropProposal(); // it left from the road before
+        applied = true;
         await _applyPlan(plan);
+        if (tripChanged) await _computeTollPlan();
         return;
       }
       _searchedDelay = current.trafficDelaySeconds;
@@ -1629,6 +1641,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _rerouting = false;
       _reroutingFor = null;
       _offRouteCount = 0;
+      // A stop reached or taken out meanwhile: the answer was for the old list.
+      if (force &&
+          _navigating &&
+          _destination == to &&
+          !identical(_stops, stops) &&
+          (!applied || _stopRemoved)) {
+        _rerouteAgain = true;
+      }
       if (_rerouteAgain) {
         _rerouteAgain = false;
         if (mounted) unawaited(_reroute(force: true));
@@ -1739,6 +1759,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   void _recordPace(LatLon pos, RouteResult route, GuidanceState g) {
     final time = _fixTime;
     if (Demo.enabled || time == null || !DrivingPace.current.enabled) return;
+    // Dropping someone off or looking for a place to park is not driving.
+    if (_nearStop(pos, 300)) return _paceRecorder.stop();
     _paceRecorder.add(pos, time, route,
         along: g.alongMeters, distanceToRoute: g.distanceToRoute, speedKmh: _speedKmh);
     // Saved along the way: iOS may close the app before the arrival.

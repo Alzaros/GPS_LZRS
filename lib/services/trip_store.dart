@@ -49,10 +49,12 @@ class SavedTrip {
     this.tollAlerted = const {},
   });
 
-  /// Whether to offer it again. [position] is null until the first GPS fix.
+  /// Whether to offer it again. Close to the destination it is over, unless a
+  /// stop was still to come (a round trip passes near its end). [position] is
+  /// null until the first GPS fix.
   bool worthResuming(DateTime now, LatLon? position) =>
       now.difference(lastSeen) <= maxAge &&
-      (position == null || distanceMeters(position, destination.position) > arrivedMeters);
+      (position == null || stops.isNotEmpty || distanceMeters(position, destination.position) > arrivedMeters);
 
   Map<String, dynamic> toJson() => {
         'destination': destination.toJson(),

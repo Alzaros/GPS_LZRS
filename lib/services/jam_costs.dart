@@ -25,15 +25,22 @@ class JamCosts {
   static const closedSeconds = 3600.0;
 
   /// Placing a jam takes a few milliseconds each. Those on the route come
-  /// first, then the longest waits.
+  /// first, then the closest to them: that is where a way around goes. The
+  /// longest waits first would be only closed roads, hundreds in a region.
   static const maxJams = 60;
 
   /// The [jams] as slower roads. Null when a jam lying on [route] cannot be
   /// placed: the caller then leaves its streets out instead.
   Future<List<SlowLine>?> of(List<Jam> jams, List<LatLon> route) async {
     final onRoute = {for (final j in jams) if (jamExclusions([j], route, maxPoints: 1).isNotEmpty) j};
-    final others = jams.where((j) => !onRoute.contains(j)).toList()
-      ..sort((a, b) => _wait(b).compareTo(_wait(a)));
+    LatLon middle(Jam j) => j.line[j.line.length ~/ 2];
+    final around = [for (final j in onRoute) middle(j)];
+    final distance = {
+      for (final j in jams)
+        if (!onRoute.contains(j))
+          j: around.fold(double.infinity, (d, p) => math.min(d, distanceMeters(p, middle(j)))),
+    };
+    final others = distance.keys.toList()..sort((a, b) => distance[a]!.compareTo(distance[b]!));
     final out = <SlowLine>[];
     for (final j in onRoute.followedBy(others.take(math.max(0, maxJams - onRoute.length)))) {
       final line = await (_calculation.placed[j] ??= _place(j));
