@@ -11,7 +11,12 @@ class MapOverlays {
   MapOverlays._();
 
   static const _dangerSource = 'danger-zones';
-  static const dangerLayer = 'danger-zones-layer';
+  static const _dangerLayer = 'danger-zones-layer';
+  static const _dangerStripes = 'danger-zones-stripes';
+  static const dangerColor = '#8E24AA';
+
+  /// Dash pattern, in line widths: purple over a red jam.
+  static const stripes = [0.4, 0.4];
   static const _flowLayer = 'traffic-layer';
 
   /// TomTom's documentation gives both spellings; an absent layer is ignored.
@@ -47,20 +52,31 @@ class MapOverlays {
 
   static Future<void> addDangerZones(MapLibreMapController map) async {
     await map.addGeoJsonSource(_dangerSource, _empty);
-    await map.addLineLayer(
-      _dangerSource,
-      dangerLayer,
-      const LineLayerProperties(
-        lineColor: '#8E24AA',
-        // Always wider than a jam or a closed road, which are drawn above.
-        lineWidth: ['interpolate', ['linear'], ['zoom'], 8, 5, 16, 14],
-        lineCap: 'round',
-        lineJoin: 'round',
-      ),
-      minzoom: 8,
-      enableInteraction: false,
-    );
+    await _addDangerLayer(map, _dangerLayer);
   }
+
+  /// [dashes]: purple dashes put over the jams, invisible on the zone itself:
+  /// red and purple alternate only where both overlap.
+  static Future<void> _addDangerLayer(MapLibreMapController map, String id, {List<double>? dashes}) =>
+      map.addLineLayer(
+        _dangerSource,
+        id,
+        LineLayerProperties(
+          lineColor: dangerColor,
+          // Always wider than a jam or a closed road, which are drawn above.
+          lineWidth: const ['interpolate', ['linear'], ['zoom'], 8, 5, 16, 14],
+          lineCap: dashes == null ? 'round' : 'butt',
+          lineJoin: 'round',
+          lineDasharray: dashes,
+        ),
+        minzoom: 8,
+        enableInteraction: false,
+      );
+
+  /// Without a TomTom key there are no jams, hence no stripes: a missing
+  /// layer is skipped.
+  static Future<void> setDangerVisible(MapLibreMapController map, bool visible) =>
+      map.setLayersVisibility([_dangerLayer, _dangerStripes], visible);
 
   static Future<void> setDangerZones(MapLibreMapController map, List<List<LatLon>> zones) =>
       map.setGeoJsonSource(_dangerSource, {
@@ -97,16 +113,25 @@ class MapOverlays {
       'incidents',
       VectorSourceProperties(tiles: [Config.incidentTiles], minzoom: 5, maxzoom: 14, attribution: '© TomTom'),
     );
-    for (var i = 0; i < _incidentLayers.length; i++) {
-      await _addIncidentLayers(map, 'incidents', i, sourceLayer: _incidentLayers[i]);
-    }
+    await _addIncidents(map, _incidentLayers);
   }
 
   /// Web preview: same drawing, simulated incidents.
   static Future<void> addDemoTraffic(MapLibreMapController map, Map<String, dynamic> incidents) async {
     await _addCrossImage(map);
     await map.addGeoJsonSource('incidents', incidents);
-    await _addIncidentLayers(map, 'incidents', 0);
+    await _addIncidents(map, const [null]);
+  }
+
+  /// Jams, then the stripes over them, then closed roads on top.
+  static Future<void> _addIncidents(MapLibreMapController map, List<String?> sourceLayers) async {
+    for (final (i, layer) in sourceLayers.indexed) {
+      await _addJamLayer(map, 'incidents', i, sourceLayer: layer);
+    }
+    await _addDangerLayer(map, _dangerStripes, dashes: stripes);
+    for (final (i, layer) in sourceLayers.indexed) {
+      await _addClosedLayers(map, 'incidents', i, sourceLayer: layer);
+    }
   }
 
   static Future<void> setTrafficVisible(MapLibreMapController map, bool visible, {bool demo = false}) async {
@@ -126,15 +151,14 @@ class MapOverlays {
           ['==', ['get', key], category],
       ];
 
-  static Future<void> _addIncidentLayers(MapLibreMapController map, String source, int i,
-      {String? sourceLayer}) async {
-    final [jam, casing, closed, shortCross, cross] = _incidentIds(i);
-    List<dynamic> width(double far, double near) => [
-          'interpolate', ['linear'], ['zoom'], 8, far, 16, near,
-        ];
+  static List<dynamic> _width(double far, double near) => [
+        'interpolate', ['linear'], ['zoom'], 8, far, 16, near,
+      ];
+
+  static Future<void> _addJamLayer(MapLibreMapController map, String source, int i, {String? sourceLayer}) async {
     await map.addLineLayer(
       source,
-      jam,
+      _incidentIds(i).first,
       LineLayerProperties(
         lineColor: const [
           'match', ['get', 'magnitude'],
@@ -143,7 +167,7 @@ class MapOverlays {
           3, '#8E0000',
           '#E53935',
         ],
-        lineWidth: width(2, 6),
+        lineWidth: _width(2, 6),
         lineCap: 'round',
         lineJoin: 'round',
       ),
@@ -151,12 +175,16 @@ class MapOverlays {
       filter: ['all', _hasCategory(6), ['!', _hasCategory(8)]],
       enableInteraction: false,
     );
-    // Closed: a black line crossed out all along, edged in white for the
-    // dark map.
+  }
+
+  /// Closed: a black line crossed out all along, edged in white for the dark
+  /// map.
+  static Future<void> _addClosedLayers(MapLibreMapController map, String source, int i, {String? sourceLayer}) async {
+    final [_, casing, closed, shortCross, cross] = _incidentIds(i);
     await map.addLineLayer(
       source,
       casing,
-      LineLayerProperties(lineColor: '#FFFFFF', lineWidth: width(4, 9), lineCap: 'round', lineJoin: 'round'),
+      LineLayerProperties(lineColor: '#FFFFFF', lineWidth: _width(4, 9), lineCap: 'round', lineJoin: 'round'),
       sourceLayer: sourceLayer,
       filter: _hasCategory(8),
       enableInteraction: false,
@@ -164,7 +192,7 @@ class MapOverlays {
     await map.addLineLayer(
       source,
       closed,
-      LineLayerProperties(lineColor: '#000000', lineWidth: width(2.5, 6), lineCap: 'round', lineJoin: 'round'),
+      LineLayerProperties(lineColor: '#000000', lineWidth: _width(2.5, 6), lineCap: 'round', lineJoin: 'round'),
       sourceLayer: sourceLayer,
       filter: _hasCategory(8),
       enableInteraction: false,
