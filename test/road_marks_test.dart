@@ -2,6 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gps_lzrs/geo.dart';
 import 'package:gps_lzrs/i18n.dart';
 import 'package:gps_lzrs/road_marks.dart';
+import 'package:gps_lzrs/services/geocoding.dart';
+import 'package:gps_lzrs/services/offline_routing.dart';
 import 'package:gps_lzrs/services/road_marks.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -46,10 +48,56 @@ void main() {
     final all = await store.load();
     expect([for (final m in all) m.pretty], [false, true]);
     final lines = roadMarksText(all).split('\n');
-    expect(lines[1], '2026-12-27T14:05 | pretty | 46.00000,-0.40000 46.00090,-0.40000');
+    expect(lines[1], '2026-12-27T14:05 | pretty | 46.0009, -0.4000 | 46.00000,-0.40000 46.00090,-0.40000');
     expect(lines[2], startsWith('2026-12-27T14:09 | dull | '));
+    await store.update(a.located(roadName: 'D 129', town: 'Aulnay'));
+    expect(roadMarksText(await store.load()), contains('| pretty | D 129 · Aulnay | 46.00000,'));
     await store.remove(b);
     expect((await store.load()).single.pretty, isTrue);
+  });
+
+  test('the road followed the longest gives its number, IGN the town', () {
+    expect(
+        OfflineRouter.longestRoadName({
+          'edges': [
+            {'names': ['Rue du Four'], 'length': 0.3},
+            {'length': 0.9},
+            {'names': ['Route de Saintes', 'D129'], 'length': 0.2},
+            {'names': ['D 129'], 'length': 0.4},
+          ],
+        }),
+        'D 129');
+    expect(OfflineRouter.longestRoadName({'edges': []}), isNull);
+    expect(
+        parseIgnTown({
+          'features': [
+            {'properties': {'city': 'Aulnay', 'postcode': '17470'}},
+          ],
+        }),
+        'Aulnay');
+    expect(parseIgnTown({'features': []}), isNull);
+  });
+
+  testWidgets('the list names the places not known yet and keeps them', (tester) async {
+    final store = RoadMarkStore();
+    await store.add(RoadMark(time: DateTime(2026, 12, 27, 14, 5), pretty: true, road: [north(0), north(100)]));
+    var asked = 0;
+    Future<void> open() => tester.pumpWidget(MaterialApp(
+          home: RoadMarksScreen(
+            key: UniqueKey(),
+            store: store,
+            locate: (_) async {
+              asked++;
+              return (road: 'D 129', town: 'Aulnay');
+            },
+          ),
+        ));
+    await open();
+    await tester.pumpAndSettle();
+    expect(find.text('D 129 · Aulnay'), findsOneWidget);
+    await open();
+    await tester.pumpAndSettle();
+    expect(asked, 1);
   });
 
   Future<RoadMarkStore> pump(WidgetTester tester, List<LatLon>? Function() stretch) async {

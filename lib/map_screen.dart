@@ -1772,6 +1772,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<({String? road, String? town})> _locateMark(RoadMark mark) async => (
+        road: mark.roadName ?? await _engine?.roadName(mark.road),
+        town: mark.town ?? await _geocoding.townAt(mark.road[mark.road.length ~/ 2]),
+      );
+
   void _recenter() {
     setState(() => _following = true);
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
@@ -2218,7 +2223,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   subtitle: Text(tr('Jolies ou moches, à envoyer après le trajet', 'Pretty or dull, to send after the trip')),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.of(ctx).push(MaterialPageRoute<void>(
-                    builder: (_) => RoadMarksScreen(store: _roadMarks),
+                    builder: (_) => RoadMarksScreen(store: _roadMarks, locate: _locateMark),
                   )),
                 ),
                 ListTile(

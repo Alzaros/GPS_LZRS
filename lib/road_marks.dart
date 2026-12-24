@@ -128,7 +128,11 @@ class _RoadMarkButtonState extends State<RoadMarkButton> {
 /// The marks made so far: check, send, delete.
 class RoadMarksScreen extends StatefulWidget {
   final RoadMarkStore store;
-  const RoadMarksScreen({super.key, required this.store});
+
+  /// Looks up the road name and the town of a mark; null for what is not found.
+  final Future<({String? road, String? town})> Function(RoadMark mark) locate;
+
+  const RoadMarksScreen({super.key, required this.store, required this.locate});
 
   @override
   State<RoadMarksScreen> createState() => _RoadMarksScreenState();
@@ -140,7 +144,20 @@ class _RoadMarksScreenState extends State<RoadMarksScreen> {
   @override
   void initState() {
     super.initState();
-    _reload();
+    _reload().then((_) => _locate());
+  }
+
+  /// Names the places not known yet. Done here and not while driving: there
+  /// is time, and more often a connection. What fails is tried next time.
+  Future<void> _locate() async {
+    for (final m in [...?_marks]) {
+      if (m.roadName != null && m.town != null) continue;
+      final found = await widget.locate(m);
+      if (!mounted) return;
+      if (found.road == null && found.town == null) continue;
+      await widget.store.update(m.located(roadName: found.road, town: found.town));
+      await _reload();
+    }
   }
 
   Future<void> _reload() async {
@@ -199,7 +216,7 @@ class _RoadMarksScreenState extends State<RoadMarksScreen> {
                       tr(
                         'Aucune route notée. Pendant un trajet en Balade, touche le bouton aux deux pouces, '
                             'puis « Jolie » ou « Moche » : la note porte sur le dernier kilomètre roulé.',
-                        'No rated road yet. During a Chill trip, tap the button with two thumbs, then "Pretty" '
+                        'No rated road yet. During a Scenic trip, tap the button with two thumbs, then "Pretty" '
                             'or "Dull": it rates the last kilometer driven.',
                       ),
                       textAlign: TextAlign.center,
@@ -224,8 +241,9 @@ class _RoadMarksScreenState extends State<RoadMarksScreen> {
                             ListTile(
                               leading: Icon(m.pretty ? Icons.thumb_up : Icons.thumb_down,
                                   color: m.pretty ? _prettyColor : _dullColor),
-                              title: Text(m.pretty ? tr('Jolie', 'Pretty') : tr('Moche', 'Dull')),
-                              subtitle: Text(_when(m.time)),
+                              title: Text(m.place),
+                              subtitle: Text(
+                                  '${m.pretty ? tr('Jolie', 'Pretty') : tr('Moche', 'Dull')} · ${_when(m.time)}'),
                               trailing: IconButton(
                                 icon: const Icon(Icons.close),
                                 tooltip: tr('Supprimer', 'Delete'),

@@ -46,11 +46,27 @@ class RoadMark {
   /// The road, in the direction driven.
   final List<LatLon> road;
 
-  const RoadMark({required this.time, required this.pretty, required this.road});
+  /// Name of that road ("D 129") and town around it, once looked up.
+  final String? roadName, town;
+
+  const RoadMark({required this.time, required this.pretty, required this.road, this.roadName, this.town});
+
+  RoadMark located({String? roadName, String? town}) => RoadMark(
+      time: time, pretty: pretty, road: road, roadName: roadName ?? this.roadName, town: town ?? this.town);
+
+  /// "D 129 · Aulnay", or the coordinates while neither is known.
+  String get place {
+    final known = [?roadName, ?town];
+    if (known.isNotEmpty) return known.join(' · ');
+    final p = road[road.length ~/ 2];
+    return '${p.lat.toStringAsFixed(4)}, ${p.lon.toStringAsFixed(4)}';
+  }
 
   Map<String, dynamic> toJson() => {
         'time': time.millisecondsSinceEpoch,
         'pretty': pretty,
+        'roadName': ?roadName,
+        'town': ?town,
         'road': [
           for (final p in road) [p.lat, p.lon],
         ],
@@ -59,6 +75,8 @@ class RoadMark {
   factory RoadMark.fromJson(Map<String, dynamic> j) => RoadMark(
         time: DateTime.fromMillisecondsSinceEpoch(j['time'] as int),
         pretty: j['pretty'] as bool,
+        roadName: j['roadName'] as String?,
+        town: j['town'] as String?,
         road: [
           for (final p in j['road'] as List) LatLon(((p as List)[0] as num).toDouble(), (p[1] as num).toDouble()),
         ],
@@ -89,17 +107,24 @@ class RoadMarkStore {
   Future<void> remove(RoadMark mark) async =>
       _save([...await load()]..removeWhere((m) => m.time.millisecondsSinceEpoch == mark.time.millisecondsSinceEpoch));
 
+  /// Replaces the mark made at the same time, if it is still there.
+  Future<void> update(RoadMark mark) async => _save([
+        for (final m in await load())
+          m.time.millisecondsSinceEpoch == mark.time.millisecondsSinceEpoch ? mark : m,
+      ]);
+
   Future<void> clear() async => (await SharedPreferences.getInstance()).remove(_key);
 }
 
 /// The marks as plain text, one per line, oldest first: it can be pasted in a
 /// conversation as well as saved as a file.
 String roadMarksText(List<RoadMark> marks) => [
-      'GPS LZRS road marks v1: time | pretty or dull | lat,lon ...',
+      'GPS LZRS road marks v2: time | pretty or dull | place | lat,lon ...',
       for (final m in marks.reversed)
         [
           m.time.toIso8601String().substring(0, 16),
           m.pretty ? 'pretty' : 'dull',
+          m.place,
           [for (final p in m.road) '${p.lat.toStringAsFixed(5)},${p.lon.toStringAsFixed(5)}'].join(' '),
         ].join(' | '),
     ].join('\n');
