@@ -200,12 +200,16 @@ bool turnsBack(RouteResult first, RouteResult second) {
   return cells(second).intersection(cells(first)).length > 15;
 }
 
-/// [a] then [b], which starts where [a] ends, as one route.
-RouteResult joinRoutes(RouteResult a, RouteResult b) {
-  final offset = a.cumulated.last;
+/// [a] then [b], which starts where [a] ends, as one route. [between] is the
+/// instruction for a stop where they meet: [b] may then start a little
+/// further, on the other side of the street for example.
+RouteResult joinRoutes(RouteResult a, RouteResult b, {Maneuver? between}) {
+  final gap = distanceMeters(a.points.last, b.points.first);
+  final apart = between != null && gap > 1;
+  final offset = a.cumulated.last + (apart ? gap : 0);
   return RouteResult(
     label: a.label == b.label ? a.label : 'Balade',
-    points: [...a.points, ...b.points.skip(1)],
+    points: [...a.points, ...b.points.skip(apart ? 0 : 1)],
     travelTimeSeconds: a.travelTimeSeconds + b.travelTimeSeconds,
     trafficDelaySeconds: a.trafficDelaySeconds + b.trafficDelaySeconds,
     lengthMeters: a.lengthMeters + b.lengthMeters,
@@ -215,6 +219,7 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
       // The joining point is not an arrival.
       for (final m in a.maneuvers)
         if (!m.maneuver.startsWith('ARRIVE')) m,
+      ?between,
       // A roundabout under way where [b] starts may be entered elsewhere by [a].
       for (final m in b.maneuvers)
         (m.offsetMeters <= 0 ? m.withoutExit() : m)

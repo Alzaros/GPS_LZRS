@@ -32,6 +32,7 @@ import 'services/offline_download.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
+import 'services/trip_legs.dart';
 import 'services/trip_store.dart';
 import 'services/trip_watch.dart';
 import 'tomtom_key_dialog.dart';
@@ -119,6 +120,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   // Route
   Place? _destination;
+
+  /// Stops before the destination, in order. While driving, those not reached
+  /// yet: the last ones of the route's. Replaced, never changed in place: a
+  /// calculation made for another list is dropped.
+  List<Place> _stops = const [];
+
+  /// Before departure: the search field is picking a stop.
+  bool _addingStop = false;
   RoutePlan? _plan;
   int _routeRequest = 0;
 
@@ -198,6 +207,16 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Place? _nextDestination;
   RoutePlan? _nextPlan;
   String? _nextError;
+
+  /// While driving: a new route must replace all legs (mode changed), or it
+  /// comes from a stop taken out of the trip.
+  bool _replanAll = false;
+  bool _stopRemoved = false;
+
+  /// Where the last stop was reached, and how long the car had not moved
+  /// before the last GPS fix.
+  LatLon? _lastStopAt;
+  Duration _still = Duration.zero;
   DateTime? _navStart;
   int _plannedSeconds = 0;
 
@@ -418,7 +437,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _fixAccuracy = p.accuracy;
     // The GPS says nothing while the car is parked: a break is not taken from
     // Chill's time allowance, or the way on would be the motorway.
-    if (_navigating && still >= Config.breakAfter) _latestArrival = _latestArrival?.add(still);
+    if (_navigating && still >= Config.breakAfter) {
+      _latestArrival = _latestArrival?.add(still);
+      // Nor is the time spent at a stop driving time.
+      if ([?_lastStopAt, ?_stops.firstOrNull?.position].any((s) => distanceMeters(s, _position!) < 500)) {
+        _navStart = _navStart?.add(still);
+      }
+    }
+    _still = still;
     final speed = p.speed >= 0 ? p.speed * 3.6 : null;
     // The course is noise at walking pace: keep none rather than a wrong one.
     _heading = (speed ?? 0) >= 10 && p.heading >= 0 ? p.heading : null;
@@ -579,6 +605,17 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         );
       }
     }
+    await map.addGeoJsonSource('route-stops', _pointsOf(const []));
+    await map.addCircleLayer(
+      'route-stops',
+      'route-stops-layer',
+      const CircleLayerProperties(
+        circleRadius: 8,
+        circleColor: '#FFFFFF',
+        circleStrokeColor: '#FF9100',
+        circleStrokeWidth: 5,
+      ),
+    );
     if (Demo.enabled) {
       await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
       await map.addCircleLayer(
@@ -602,6 +639,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         for (final t in r.traffic)
           if (t.endMeters case final end? when end > t.startMeters && t.delaySeconds >= 30) (t.startMeters, end),
       ];
+
+  Map<String, dynamic> _pointsOf(List<LatLon> points) => {
+    'type': 'FeatureCollection',
+    'features': [
+      for (final p in points)
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {'type': 'Point', 'coordinates': [p.lon, p.lat]},
+        },
+    ],
+  };
 
   Map<String, dynamic> _linesOf(List<List<LatLon>> lines) => {
     'type': 'FeatureCollection',
@@ -687,6 +736,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           : plan.options.where((o) => !identical(o, r)).toList();
       await _optional(() => MapOverlays.setDangerVisible(map, _dangerLinesVisible));
       await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
+      await map.setGeoJsonSource(
+          'route-stops', _pointsOf([if (r != null) for (final s in _stops) s.position]));
     }
     if (r == null || r.points.length < 2) {
       if (!all) return;
@@ -701,7 +752,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       from = _drivenMeters;
     } else if (_navigating && _position != null) {
       // Route just received: the car has moved on since it was asked for.
-      final g = GuidanceState.compute(_position!, r, lastAlong: 0);
+      final g = GuidanceState.compute(_position!, r, lastAlong: 0, until: _nextStopMeters(r));
       if (g.distanceToRoute <= Config.offRouteMeters) from = g.alongMeters;
     }
     if (before != null && before.from == from) return;
@@ -799,6 +850,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   Future<void> _selectDestination(Place place) async {
     if (_navigating) return _previewNext(place);
+    if (_addingStop) return _addStop(place);
     FocusScope.of(context).unfocus();
     if (_interrupted != null) _forgetInterrupted();
     setState(() {
@@ -807,6 +859,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _tollPlan = null;
       _tollAlerted.clear();
       _destination = place;
+      _stops = const [];
       _avoids = _defaultAvoids();
       _plans = const {};
       _results = [];
@@ -816,11 +869,107 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     await _computeRoute(fit: true);
   }
 
-  // ------------------------------------------------- Search during a trip
+  // ---------------------------------------------------------------- Stops
 
-  void _openTripSearch() {
+  /// Adds [place] after the other stops, before the destination.
+  Future<void> _addStop(Place place) async {
+    _closePlaceSearch();
+    if (_stops.length < maxStops) await _setStops([..._stops, place]);
+  }
+
+  /// Before departure: new list of stops, new routes.
+  Future<void> _setStops(List<Place> stops) {
     setState(() {
-      _tripSearch = true;
+      _stops = stops;
+      _tollSaverOn = false;
+    });
+    return _computeRoute(fit: true);
+  }
+
+  /// Where the next stop is on [r], or infinity.
+  double _nextStopMeters(RouteResult r) => r.nextStopMeters(_stops.length) ?? double.infinity;
+
+  void _checkStop(LatLon car, RouteResult route, GuidanceState g) {
+    final at = route.nextStopMeters(_stops.length);
+    if (at == null ||
+        !stopReached(car, route, at, g.alongMeters, speedKmh: _speedKmh, parked: _still >= Config.breakAfter)) {
+      return;
+    }
+    final stop = _stops.first;
+    setState(() => _stops = _stops.sublist(1));
+    _lastStopAt = car;
+    _beep();
+    _showAlert(tr('Étape atteinte : ${stop.name}', 'Stop reached: ${stop.name}'), const Duration(seconds: 10));
+    _keepTrip();
+    _drawRoute();
+  }
+
+  /// While driving: the next stop is given up, straight on to what follows.
+  void _skipStop() {
+    if (_stops.isEmpty) return;
+    setState(() => _stops = _stops.sublist(1));
+    _stopRemoved = true;
+    _dropProposal();
+    _keepTrip();
+    _reroute(force: true);
+  }
+
+  /// While driving: goes by the place just searched, then on with the trip.
+  Future<void> _addNextAsStop() async {
+    final place = _nextDestination, to = _destination;
+    if (place == null || to == null || _stops.length >= maxStops) return;
+    setState(() {
+      _nextPlan = null;
+      _nextError = null;
+    });
+    try {
+      RoutePlan plan;
+      List<Place> before;
+      RouteMode mode;
+      do {
+        before = _stops;
+        mode = _mode;
+        plan = await _nextRouting.planTrip(
+          _position!,
+          [place, ...before],
+          to.position,
+          mode: mode,
+          maxDetourPercent: _detourPercent,
+          avoid: _avoid,
+          heading: _heading,
+          tollAware: _tollAware,
+        );
+        if (!mounted || !_navigating || !identical(_nextDestination, place) || _destination != to) return;
+      } while (!identical(before, _stops) || mode != _mode); // a stop reached meanwhile
+      _dropNext();
+      _dropProposal();
+      setState(() => _stops = [place, ...before]);
+      _latestArrival = _chillDeadline(plan);
+      _forecastAgain(plan);
+      await _applyPlan(plan);
+      _keepTrip();
+    } catch (e) {
+      if (mounted && identical(_nextDestination, place)) setState(() => _nextError = safeError(e));
+    }
+  }
+
+  /// The trip is not the one planned at departure any more: its forecast is
+  /// the time already driven plus the new [plan].
+  void _forecastAgain(RoutePlan plan) {
+    final driven = DateTime.now().difference(_navStart ?? DateTime.now()).inSeconds;
+    _plannedSeconds = driven + plan.chosen.travelTimeSeconds;
+    _searchedAt = DateTime.now();
+    _searchedDelay = plan.chosen.trafficDelaySeconds;
+  }
+
+  // ------------------------------------------- Search with a route on screen
+
+  /// The search field is open over a trip, or to pick a stop.
+  bool get _placeSearch => _tripSearch || _addingStop;
+
+  void _openPlaceSearch() {
+    setState(() {
+      _navigating ? _tripSearch = true : _addingStop = true;
       _results = [];
       _searchMessage = null;
       _searchCtrl.clear();
@@ -828,11 +977,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) => _searchFocus.requestFocus());
   }
 
-  void _closeTripSearch() {
+  void _closePlaceSearch() {
     _debounce?.cancel();
     _searchFocus.unfocus();
     setState(() {
-      _tripSearch = false;
+      _tripSearch = _addingStop = false;
       _results = [];
       _searchMessage = null;
       _searchCtrl.text = _destination?.name ?? '';
@@ -842,7 +991,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Computes the way to [place] and offers it. Same mode and ticks (no
   /// tolls...) as the trip under way.
   Future<void> _previewNext(Place place) async {
-    _closeTripSearch();
+    _closePlaceSearch();
     setState(() {
       _nextDestination = place;
       _nextPlan = null;
@@ -883,6 +1032,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _tollSaverOn = false;
       _tollDismissed = false;
       _destination = place;
+      _stops = const [];
       _searchCtrl.text = place.name;
       _beginTrip(plan);
     });
@@ -893,7 +1043,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   Widget _buildNext(Place place) {
     final r = _nextPlan?.chosen;
-    return _sheet(
+    return _sheet(Column(mainAxisSize: MainAxisSize.min, children: [
       Row(
         children: [
           if (r == null && _nextError == null)
@@ -919,11 +1069,24 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ],
             ),
           ),
-          TextButton(onPressed: _dropNext, child: Text(tr('Annuler', 'Cancel'))),
-          if (r != null) FilledButton(onPressed: _acceptNext, child: Text(tr('Y aller', 'Go'))),
         ],
       ),
-    );
+      const SizedBox(height: 4),
+      Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          TextButton(onPressed: _dropNext, child: Text(tr('Annuler', 'Cancel'))),
+          if (r != null) ...[
+            if (_stops.length < maxStops) ...[
+              const SizedBox(width: 8),
+              FilledButton.tonal(onPressed: _addNextAsStop, child: Text(tr('Étape', 'Add stop'))),
+            ],
+            const SizedBox(width: 8),
+            FilledButton(onPressed: _acceptNext, child: Text(tr('Y aller', 'Go'))),
+          ],
+        ],
+      ),
+    ]));
   }
 
   Future<void> _computeRoute({bool fit = false}) async {
@@ -944,8 +1107,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     try {
       final RoutePlan plan;
       if (_navigating) {
-        plan = await _routing.plan(
+        plan = await _routing.planTrip(
           from,
+          _stops,
           to.position,
           mode: _mode,
           maxDetourPercent: _detourPercent,
@@ -963,6 +1127,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           maxDetourPercent: _detourPercent,
           avoidFor: (m) => _avoids[m] ?? const RouteAvoid(),
           tollAware: _tollAware,
+          stops: _stops,
           onFirst: (p) {
             if (!mounted || request != _routeRequest || _destination != to) return;
             first = p;
@@ -989,7 +1154,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (!mounted || request != _routeRequest || _destination != to) return;
       await _applyPlan(plan, fit: fit);
     } catch (e) {
-      if (mounted && request == _routeRequest) setState(() => _error = safeError(e));
+      if (mounted && request == _routeRequest) {
+        setState(() {
+          _error = safeError(e);
+          // The route still shown is the one before the change.
+          if (_plan case final shown?) _stops = shown.chosen.stops;
+        });
+      }
     } finally {
       if (mounted && request == _routeRequest) setState(() => _loading = false);
     }
@@ -1047,6 +1218,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     FocusScope.of(context).unfocus();
     setState(() {
       _destination = null;
+      _stops = const [];
+      _addingStop = false;
       _plan = null;
       _loading = false;
       _error = null;
@@ -1109,6 +1282,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _offersMutedUntil = null;
     _latestArrival = _chillDeadline(plan);
     _quotaTold = false;
+    _replanAll = _stopRemoved = false;
+    _lastStopAt = null;
+    _still = Duration.zero;
   }
 
   /// Chill's time allowance for the whole trip, so that every reroute does
@@ -1129,7 +1305,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _tripWatch.stop();
     WakelockPlus.disable().catchError((_) {});
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
-    if (_tripSearch) _closeTripSearch();
+    if (_tripSearch) _closePlaceSearch();
     _flattenMap();
     setState(() {
       _nextDestination = null;
@@ -1157,6 +1333,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     if (!_navigating || to == null || start == null) return;
     _tripStore.save(SavedTrip(
       destination: to,
+      stops: _stops,
       mode: _mode,
       avoids: _avoids,
       startedAt: start,
@@ -1206,8 +1383,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final latest = trip.latestArrival?.add(DateTime.now().difference(trip.lastSeen));
     final RoutePlan plan;
     try {
-      plan = await _routing.plan(
+      plan = await _routing.planTrip(
         from,
+        trip.stops,
         trip.destination.position,
         mode: trip.mode,
         maxDetourPercent: _detourPercent,
@@ -1233,6 +1411,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _interrupted = null;
       _resuming = false;
       _destination = trip.destination;
+      _stops = trip.stops;
       _searchCtrl.text = trip.destination.name;
       _mode = trip.mode;
       _avoids = trip.avoids;
@@ -1264,6 +1443,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 4),
           Text(trip.destination.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          if (trip.stops.isNotEmpty)
+            Text('${tr('par', 'via')} ${trip.stops.map((s) => s.name).join(', ')}',
+                maxLines: 1, overflow: TextOverflow.ellipsis),
           Text(
             _resumeError ??
                 (!_resuming
@@ -1366,13 +1548,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     if (Demo.enabled && !force) return;
     final from = _position, to = _destination;
     if (from == null || to == null) return;
+    final stops = _stops;
     _rerouting = true;
     _reroutingFor = (force: force, mode: _mode);
     try {
       var current = _plan?.chosen;
       if (!force && current != null) {
         final before = _plan!;
-        final live = await _routing.refresh(current, _guidance?.alongMeters ?? 0);
+        final live = await _routing.refresh(current, _guidance?.alongMeters ?? 0, stopsLeft: stops.length);
         if (!mounted || !_navigating || _rerouteAgain || !identical(_plan, before)) return;
         if (live == null) return; // no network: keep the route and its times
         current = live;
@@ -1393,9 +1576,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         }
       }
       final start = _position ?? from;
-      final latest = _latestArrival;
-      final plan = await _routing.plan(
+      // Without a stop, the time it took is not Chill's to spend.
+      final latest = _stopRemoved ? null : _latestArrival;
+      final plan = await _routing.planTrip(
         start,
+        stops,
         to.position,
         mode: _mode,
         maxDetourPercent: _detourPercent,
@@ -1406,11 +1591,19 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             : null,
         tollAware: _tollAware,
         urgent: force,
+        current: current,
+        keepNextLegs: force && !_replanAll,
       );
-      if (!mounted || !_navigating || _rerouteAgain || _destination != to) return;
+      if (!mounted || !_navigating || _rerouteAgain || _destination != to || !identical(_stops, stops)) return;
       _searchedAt = DateTime.now();
       _tellQuota();
       if (force || current == null) {
+        if (_stopRemoved) {
+          final saved = _remainingSeconds() - plan.chosen.travelTimeSeconds;
+          _latestArrival = _latestArrival?.subtract(Duration(seconds: math.max(0, saved)));
+          _forecastAgain(plan);
+        }
+        _replanAll = _stopRemoved = false;
         if (_mode == RouteMode.chill) _latestArrival ??= _chillDeadline(plan);
         _searchedDelay = plan.chosen.trafficDelaySeconds;
         _dropProposal(); // it left from the road before
@@ -1479,6 +1672,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   void _changeModeWhileDriving(RouteMode mode) {
     setState(() => _mode = mode);
     _latestArrival = null; // set again from the new mode's route
+    _replanAll = true;
     _settings.setRouteMode(mode.name);
     _keepTrip();
     _rerouteTimer?.cancel();
@@ -1503,7 +1697,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final route = _plan?.chosen;
     if (pos == null || route == null) return;
     final last = identical(route, _guidedRoute) ? _guidance : null;
-    final g = GuidanceState.compute(pos, route, lastAlong: last?.alongMeters ?? 0);
+    final g = GuidanceState.compute(pos, route, lastAlong: last?.alongMeters ?? 0, until: _nextStopMeters(route));
     setState(() => _guidance = g);
     if (g.distanceToRoute <= Config.offRouteMeters) {
       // The iPhone's arrow glides from the previous fix to this one: the line
@@ -1515,6 +1709,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _guidedRoute = route;
     _drawLines();
     _recordPace(pos, route, g);
+    _checkStop(pos, route, g);
 
     if (g.remainingMeters < 30) {
       _beep();
@@ -1634,6 +1829,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Points of the screen hidden by the banner and by the trip card.
   static const _bannerHeight = 100.0, _tripCardHeight = 110.0;
 
+  /// Height of the line about the next stop in the trip card.
+  static const _stopLineHeight = 40.0;
+  double get _stopLine => _navigating && _stops.isNotEmpty ? _stopLineHeight : 0;
+
   /// Frames the road ahead of the car: zooms out at speed (motorway) and in
   /// at low speed (town), flat or tilted (setting). [again] sends it even if
   /// nothing changed, after something else moved the map.
@@ -1646,7 +1845,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       kmh: _speedKmh ?? 0,
       size: screen.size,
       top: screen.padding.top + _bannerHeight,
-      bottom: screen.padding.bottom + _tripCardHeight,
+      bottom: screen.padding.bottom + _tripCardHeight + _stopLine,
       latitude: pos.lat,
     );
     if (again || view != _driveView) {
@@ -1724,7 +1923,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Widget _buildRecenterButton() {
     return Positioned(
       right: 16,
-      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + 72,
+      bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + 72 + _stopLine,
       child: FloatingActionButton.extended(
         heroTag: 'recenter',
         onPressed: _recenter,
@@ -1738,11 +1937,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Widget _buildTripSearchButton() {
     return Positioned(
       right: 16,
-      bottom: MediaQuery.of(context).padding.bottom + 130,
+      bottom: MediaQuery.of(context).padding.bottom + 130 + _stopLine,
       child: FloatingActionButton.small(
         heroTag: 'trip-search',
         tooltip: tr('Rechercher', 'Search'),
-        onPressed: _openTripSearch,
+        onPressed: _openPlaceSearch,
         child: const Icon(Icons.search),
       ),
     );
@@ -2342,7 +2541,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     else if (_navigating && _proposal != null)
                       _buildProposal(_proposal!),
                     if (_interrupted case final trip? when !_navigating) _buildResume(trip),
-                    _buildBottom(),
+                    if (!_addingStop) _buildBottom(),
                   ],
                 ),
               ),
@@ -2365,11 +2564,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             borderRadius: BorderRadius.circular(28),
             child: Row(
               children: [
-                if (_tripSearch)
+                if (_placeSearch)
                   IconButton(
                     icon: const Icon(Icons.arrow_back),
                     tooltip: tr('Retour au trajet', 'Back to the trip'),
-                    onPressed: _closeTripSearch,
+                    onPressed: _closePlaceSearch,
                   )
                 else ...[
                   const SizedBox(width: 16),
@@ -2383,7 +2582,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     onSubmitted: _onSearchSubmitted,
                     textInputAction: TextInputAction.search,
                     decoration: InputDecoration(
-                      hintText: tr('Où va-t-on ?', 'Where to?'),
+                      hintText: _addingStop ? tr('Quelle étape ?', 'Which stop?') : tr('Où va-t-on ?', 'Where to?'),
                       border: InputBorder.none,
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 12,
@@ -2401,7 +2600,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
                   ),
-                if (!_tripSearch && (_destination != null || _searchCtrl.text.isNotEmpty))
+                if (!_placeSearch && (_destination != null || _searchCtrl.text.isNotEmpty))
                   IconButton(
                     icon: const Icon(Icons.close),
                     onPressed: _clearRoute,
@@ -2464,12 +2663,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ),
               ),
             )
-          else if ((_destination == null || _tripSearch) &&
+          else if ((_destination == null || _placeSearch) &&
               _searchFocus.hasFocus &&
               _searchCtrl.text.trim().length < 3 &&
               _recent.isNotEmpty)
             _buildRecent()
-          else if (_destination == null || _tripSearch)
+          else if (_destination == null || _placeSearch)
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Wrap(
@@ -2700,7 +2899,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     return Positioned(
       left: 16,
       bottom:
-          MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24),
+          MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + _stopLine,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
@@ -2800,21 +2999,20 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     if (_navigating) {
       final remaining = _guidance?.remainingMeters ?? r.lengthMeters;
       final secs = _remainingSeconds();
-      final eta = DateTime.now().add(Duration(seconds: secs));
-      return _sheet(
+      return _sheet(Column(mainAxisSize: MainAxisSize.min, children: [
+        if (_stops.firstOrNull case final stop?) _buildNextStop(stop, r),
         Row(
           children: [
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    L10n.en
-                        ? 'Arrival ${eta.hour}:${eta.minute.toString().padLeft(2, '0')}'
-                        : 'Arrivée ${eta.hour}h${eta.minute.toString().padLeft(2, '0')}',
-                    style: const TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
+                  // On one line: the buttons above the card count on its height.
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '${tr('Arrivée', 'Arrival')} ${_clock(secs)}',
+                      style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
                     ),
                   ),
                   Text(
@@ -2823,6 +3021,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 ],
               ),
             ),
+            const SizedBox(width: 8),
             if (_loading)
               const Padding(
                 padding: EdgeInsets.only(right: 12),
@@ -2862,7 +3061,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             ),
           ],
         ),
-      );
+      ]));
     }
 
     final extra = plan.extraSeconds;
@@ -2872,6 +3071,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
+          for (final (i, stop) in _stops.indexed) _buildStopRow(i, stop),
           Row(
             children: [
               Expanded(
@@ -3028,6 +3228,57 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// Clock time in [seconds] from now.
+  String _clock(int seconds) {
+    final t = DateTime.now().add(Duration(seconds: seconds));
+    return '${t.hour}${L10n.en ? ':' : 'h'}${t.minute.toString().padLeft(2, '0')}';
+  }
+
+  /// While driving: when the next stop is reached, and a way to give it up.
+  Widget _buildNextStop(Place stop, RouteResult r) {
+    final at = r.nextStopMeters(_stops.length);
+    final time = at == null ? '' : ' ${_clock(r.secondsLeft(_guidance?.alongMeters ?? 0, to: at))}';
+    return SizedBox(
+      height: _stopLineHeight,
+      child: Row(
+        children: [
+          const Icon(Icons.location_on, size: 20, color: Color(0xFFFF9100)),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text('${tr('Étape', 'Stop')}$time · ${stop.name}', maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close, size: 20),
+            tooltip: tr("Retirer l'étape", 'Remove stop'),
+            onPressed: _skipStop,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Before departure: stop number [i], with what changes it.
+  Widget _buildStopRow(int i, Place stop) {
+    return Row(
+      children: [
+        const Icon(Icons.location_on, size: 20, color: Color(0xFFFF9100)),
+        const SizedBox(width: 6),
+        Expanded(child: Text(stop.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
+        if (i == 0 && _stops.length > 1)
+          IconButton(
+            icon: const Icon(Icons.swap_vert),
+            tooltip: tr("Changer l'ordre", 'Swap order'),
+            onPressed: _loading ? null : () => _setStops(_stops.reversed.toList()),
+          ),
+        IconButton(
+          icon: const Icon(Icons.close),
+          tooltip: tr("Retirer l'étape", 'Remove stop'),
+          onPressed: _loading ? null : () => _setStops([..._stops]..removeAt(i)),
+        ),
+      ],
+    );
+  }
+
   /// Per-trip choices: tolls, and ferries (e.g. the Royan bac). In Chill one
   /// two-sided button: no tolls (free motorways may still be used), or a mix
   /// with any motorway. There is no "no motorway" choice: what Alban wants to
@@ -3047,6 +3298,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       spacing: 8,
       runSpacing: 4,
       children: [
+        if (_stops.length < maxStops)
+          ActionChip(
+            avatar: const Icon(Icons.add_location_alt_outlined, size: 18),
+            label: Text(tr('Étape', 'Stop')),
+            tooltip: tr('Ajouter une étape', 'Add a stop'),
+            visualDensity: VisualDensity.compact,
+            onPressed: _loading ? null : _openPlaceSearch,
+          ),
         if (_mode == RouteMode.chill)
           SegmentedButton<bool>(
             showSelectedIcon: false,
