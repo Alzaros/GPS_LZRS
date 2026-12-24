@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'config.dart';
 import 'i18n.dart';
+import 'look.dart';
 import 'map_screen.dart';
 import 'services/driving_pace.dart';
 import 'services/favorites.dart';
@@ -30,11 +31,14 @@ class GpsPersoApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'GPS LZRS',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF33CCFF)),
-      home: const MapScreen(),
+    return ValueListenableBuilder(
+      valueListenable: Look.night,
+      builder: (_, night, _) => MaterialApp(
+        title: 'GPS LZRS',
+        debugShowCheckedModeBanner: false,
+        theme: Look.theme(night: night),
+        home: const MapScreen(),
+      ),
     );
   }
 }

@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'demo_roads.dart';
 import 'geo.dart';
 import 'i18n.dart';
+import 'map_style.dart';
 import 'services/danger_zones.dart';
 import 'services/geocoding.dart';
 import 'services/routing.dart';
@@ -25,10 +26,8 @@ class Demo {
   /// Simulated driving speed (m/s, about 50 km/h).
   static const speedMs = 14.0;
 
-  /// Map style without tiles: a plain ground with a light grid, so moving and
-  /// turning the map stays visible.
-  /// Map style without tiles: a plain ground. The Bordeaux streets
-  /// (web/preview/roads.json) are added on top once loaded.
+  /// Map style without tiles: a plain ground. The Bordeaux streets, parks and
+  /// buildings (web/preview) are added on top once loaded.
   static String style(bool night) => jsonEncode({
         'version': 8,
         'sources': <String, dynamic>{},
@@ -36,7 +35,7 @@ class Demo {
           {
             'id': 'bg',
             'type': 'background',
-            'paint': {'background-color': night ? '#2b3440' : '#ece9e1'},
+            'paint': {'background-color': MapStyle(night).ground},
           },
         ],
       });

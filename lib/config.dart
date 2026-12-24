@@ -14,11 +14,10 @@ class Config {
   static String tomtomKey = buildKey;
   static const buildKey = kReleaseMode ? '' : String.fromEnvironment('TOMTOM_KEY');
 
-  /// OpenFreeMap base styles (OpenStreetMap data, free, no key).
-  static const styleDay = 'https://tiles.openfreemap.org/styles/liberty';
-  /// Night: "fiord" (dark blue-grey, readable streets) rather than "dark",
-  /// which was far too black on the iPhone.
-  static const styleNight = 'https://tiles.openfreemap.org/styles/fiord';
+  /// OpenFreeMap style (OpenStreetMap data, free, no key) saved for offline
+  /// use. The map shows our own style (lib/map_style.dart), day or night: it
+  /// reads the same tiles and fonts, so one download serves both.
+  static const offlineStyle = 'https://tiles.openfreemap.org/styles/liberty';
 
   /// TomTom live traffic tiles for the whole map, Waze-like: only roads
   /// slower than usual are coloured (orange to dark red), free-flowing roads

@@ -72,17 +72,15 @@ class OfflineAutoService {
         }
         if (!await _onWifi()) return; // stop as soon as Wi-Fi is lost
         await setOfflineTileCountLimit(100000);
-        for (final style in [Config.styleDay, Config.styleNight]) {
-          await downloadWholeRegion(
-            OfflineRegionDefinition(
-              bounds: bounds,
-              mapStyleUrl: style,
-              minZoom: 5,
-              maxZoom: maxZoom,
-            ),
-            name: 'auto:$key',
-          );
-        }
+        await downloadWholeRegion(
+          OfflineRegionDefinition(
+            bounds: bounds,
+            mapStyleUrl: Config.offlineStyle,
+            minZoom: 5,
+            maxZoom: maxZoom,
+          ),
+          name: 'auto:$key',
+        );
         done[key] = DateTime.now().toIso8601String();
         await prefs.setStringList(_doneKey, [
           for (final e in done.entries) '${e.key}=${e.value}',

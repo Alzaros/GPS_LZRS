@@ -15,7 +15,9 @@ import 'drive_camera.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'maneuver_arrow.dart';
+import 'look.dart';
 import 'map_overlays.dart';
+import 'map_style.dart';
 import 'navigation.dart';
 import 'road_marks.dart';
 import 'route_line.dart';
@@ -419,7 +421,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     });
   }
 
-  /// The blue dot, drawn by hand in the preview (no GPS puck on the web).
+  /// The car's arrow, drawn by hand in the preview (no GPS puck on the web).
   Future<void> _drawDemoCar() async {
     final p = _position;
     if (!Demo.enabled || p == null || !_styleReady) return;
@@ -428,7 +430,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       'features': [
         {
           'type': 'Feature',
-          'properties': <String, dynamic>{},
+          'properties': {'heading': _heading ?? 0},
           'geometry': {'type': 'Point', 'coordinates': [p.lon, p.lat]},
         },
       ],
@@ -457,7 +459,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     if (speed != _speedKmh) setState(() => _speedKmh = speed);
     if (first && !_navigating) {
       _map?.moveCamera(
-        CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13),
+        CameraUpdate.newCameraPosition(
+          CameraPosition(target: LatLng(p.latitude, p.longitude), zoom: _homeZoom, tilt: _homeTilt),
+        ),
       );
     }
     if (first) _checkInterrupted();
@@ -536,42 +540,64 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   Future<void> _addDemoStreets(MapLibreMapController map) async {
     final streets = await DemoRoads.load();
+    final city = await DemoRoads.loadCity();
     if (streets == null || !mounted) return;
-    final n = _night;
+    final look = MapStyle(_night);
+    await map.addGeoJsonSource('demo-parks', city.parks);
+    await map.addFillLayer('demo-parks', 'demo-parks-layer', FillLayerProperties(fillColor: look.park));
     await map.addGeoJsonSource('demo-water', streets.waterGeoJson());
-    await map.addFillLayer(
-      'demo-water',
-      'demo-water-layer',
-      FillLayerProperties(fillColor: n ? '#1c2633' : '#aad3df'),
-    );
+    await map.addFillLayer('demo-water', 'demo-water-layer', FillLayerProperties(fillColor: look.water));
     await map.addGeoJsonSource('demo-roads', streets.roadsGeoJson());
     // Small streets first, big roads on top; width grows with the zoom.
-    Object width(double z10, double z16) => [
-          'interpolate', ['linear'], ['zoom'], 10, z10, 16, z16,
+    Object width(double z10, double z13, double z16) => [
+          'interpolate', ['exponential', 1.5], ['zoom'], 10, z10, 13, z13, 16, z16,
         ];
-    for (final (id, classes, color, w10, w16) in [
-      ('demo-minor', [4, 5], n ? '#45556a' : '#ffffff', 0.4, 5.0),
-      ('demo-major', [2, 3], n ? '#5f7590' : '#fcd68a', 1.0, 8.0),
-      ('demo-motorway', [0, 1], n ? '#8a6d4a' : '#f29f5c', 1.5, 10.0),
-    ]) {
-      await map.addLineLayer(
-        'demo-roads',
-        id,
-        LineLayerProperties(lineColor: color, lineWidth: width(w10, w16), lineCap: 'round', lineJoin: 'round'),
-        filter: ['in', ['get', 'c'], ['literal', classes]],
-      );
+    for (final casing in [true, false]) {
+      final extra = casing ? 2.0 : 0.0;
+      for (final (id, classes, color, z10, z13, z16) in [
+        ('demo-minor', [5], look.road, 0.2, 1.2, 7.5),
+        ('demo-street', [4], look.road, 0.4, 2.4, 11.0),
+        ('demo-major', [2, 3], look.mainRoad, 1.2, 3.6, 14.0),
+        ('demo-motorway', [0, 1], look.motorway, 2.4, 5.0, 15.0),
+      ]) {
+        await map.addLineLayer(
+          'demo-roads',
+          casing ? '$id-casing' : id,
+          LineLayerProperties(
+            lineColor: !casing
+                ? color
+                : id == 'demo-motorway'
+                    ? look.motorwayCasing
+                    : look.casing,
+            lineWidth: width(z10 + extra / 2, z13 + extra, z16 + extra),
+            lineCap: 'round',
+            lineJoin: 'round',
+          ),
+          filter: ['in', ['get', 'c'], ['literal', classes]],
+        );
+      }
     }
+    await map.addGeoJsonSource('demo-buildings', city.buildings);
+    await map.addFillExtrusionLayer(
+      'demo-buildings',
+      'demo-buildings-layer',
+      FillExtrusionLayerProperties(
+        fillExtrusionColor: look.buildingColor(['get', 'h']),
+        fillExtrusionHeight: ['*', MapStyle.heightScale, ['get', 'h']],
+      ),
+      minzoom: 14,
+    );
   }
 
   Future<void> _addRouteLayers(MapLibreMapController map) async {
+    final look = MapStyle(_night);
     await map.addGeoJsonSource('route-alt', _lineGeoJson(null));
     await map.addLineLayer(
       'route-alt',
       'route-alt-layer',
-      const LineLayerProperties(
-        lineColor: '#9AA0A6',
-        lineWidth: 5,
-        lineOpacity: 0.8,
+      LineLayerProperties(
+        lineColor: MapStyle(_night).otherRoute,
+        lineWidth: 5.5,
         lineCap: 'round',
         lineJoin: 'round',
       ),
@@ -603,7 +629,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     // does not show.
     await map.addGeoJsonSource('route', _lineGeoJson(null));
     await map.addGeoJsonSource('route-far', _lineGeoJson(null));
-    for (final (suffix, color, width) in [('casing', '#0B57D0', 10.0), ('layer', '#33CCFF', 6.0)]) {
+    for (final (suffix, color, width) in [('casing', look.routeCasing, 11.0), ('layer', look.route, 7.5)]) {
       for (final source in ['route-far', 'route']) {
         await map.addLineLayer(
           source,
@@ -625,14 +651,17 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
     if (Demo.enabled) {
       await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
-      await map.addCircleLayer(
+      await map.addImage('demo-car', await carImage(night: _night), false, 3);
+      await map.addSymbolLayer(
         'demo-car',
         'demo-car-layer',
-        const CircleLayerProperties(
-          circleRadius: 9,
-          circleColor: '#1A73E8',
-          circleStrokeColor: '#FFFFFF',
-          circleStrokeWidth: 3,
+        const SymbolLayerProperties(
+          iconImage: 'demo-car',
+          iconAllowOverlap: true,
+          iconIgnorePlacement: true,
+          iconRotate: ['get', 'heading'],
+          iconRotationAlignment: 'map',
+          iconPitchAlignment: 'viewport',
         ),
       );
       await _drawDemoCar();
@@ -794,6 +823,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (p.lon < minLon) minLon = p.lon;
       if (p.lon > maxLon) maxLon = p.lon;
     }
+    // The whole trip is easier to compare on a flat map, north up.
+    // Set first and at once: the bounds are framed for the current angle.
+    await _map?.moveCamera(CameraUpdate.tiltTo(0));
+    await _map?.moveCamera(CameraUpdate.bearingTo(0));
     await _map?.animateCamera(
       CameraUpdate.newLatLngBounds(
         LatLngBounds(
@@ -803,8 +836,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         left: 40,
         right: 40,
         // Phone on its side: 460 points of margins would not fit.
-        top: math.min(160, height * 0.2),
-        bottom: math.min(300, height * 0.4),
+        // The card covers up to 430 points at the bottom.
+        top: math.min(140, height * 0.17),
+        bottom: math.min(430, height * 0.51),
       ),
     );
   }
@@ -1246,6 +1280,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _searchCtrl.clear();
     });
     _drawRoute();
+    if (_position case final p?) {
+      _map?.animateCamera(CameraUpdate.newCameraPosition(
+        CameraPosition(target: LatLng(p.lat, p.lon), zoom: _homeZoom, tilt: _homeTilt),
+      ));
+    }
   }
 
   /// Picks another of the proposed routes (before departure).
@@ -1903,6 +1942,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Without a trip: close enough to see the streets around, tilted to show
+  /// the buildings unless the flat view was chosen.
+  static const _homeZoom = 15.0;
+  double get _homeTilt => _threeD ? 45 : 0;
+
   /// End of the trip: back to a flat map, centred on the whole screen.
   Future<void> _flattenMap() async {
     _driveView = null;
@@ -1924,14 +1968,14 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Compass under the search bar / guidance banner: the needle shows north;
   /// a tap turns the map back to north up (before departure).
   Widget _buildCompass() {
-    final top = MediaQuery.of(context).padding.top + (_navigating ? 104 : 76);
+    final top = MediaQuery.of(context).padding.top + (_navigating ? 116 : _destination == null ? 124 : 80);
     return Positioned(
       top: top,
       right: 12,
       child: Material(
         shape: const CircleBorder(),
         elevation: 4,
-        color: _night ? const Color(0xFF263238) : Colors.white,
+        color: Look.theme(night: _night).colorScheme.surface,
         child: InkWell(
           customBorder: const CircleBorder(),
           onTap: _navigating
@@ -1956,6 +2000,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       bottom: MediaQuery.of(context).padding.bottom + (_plan != null ? 130 : 24) + 72 + _stopLine,
       child: FloatingActionButton.extended(
         heroTag: 'recenter',
+        backgroundColor: Look.orange,
+        foregroundColor: Look.onOrange,
+        shape: const StadiumBorder(),
         onPressed: _recenter,
         icon: const Icon(Icons.navigation),
         label: Text(tr('Recentrer', 'Re-centre')),
@@ -2164,8 +2211,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       margin: const EdgeInsets.only(top: 8),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: const Color(0xFFFF9100).withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
+        color: Look.orange.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(Look.blockRadius),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
@@ -2200,7 +2247,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   // ---------------------------------------------------------------- Offline map
 
-  /// Downloads the map around the route (day and night styles) for areas
+  /// Downloads the map around the route for areas
   /// without mobile data. Routing and traffic still need a connection.
   Future<void> _downloadOffline(RouteResult r) async {
     var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0;
@@ -2217,24 +2264,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
     try {
       await setOfflineTileCountLimit(100000);
-      final styles = [Config.styleDay, Config.styleNight];
-      for (var i = 0; i < styles.length; i++) {
-        final step = i == 0 ? tr('jour', 'day') : tr('nuit', 'night');
-        await downloadWholeRegion(
-          OfflineRegionDefinition(
-            bounds: bounds,
-            mapStyleUrl: styles[i],
-            minZoom: 5,
-            maxZoom: 14,
-          ),
-          name: '${_destination?.name ?? tr('Trajet', 'Trip')} ($step)',
-          onProgress: (percent) {
-            if (mounted) {
-              _showOfflineStatus('${tr('Carte hors ligne', 'Offline map')} ($step) : ${percent.round()} %');
-            }
-          },
-        );
-      }
+      await downloadWholeRegion(
+        OfflineRegionDefinition(
+          bounds: bounds,
+          mapStyleUrl: Config.offlineStyle,
+          minZoom: 5,
+          maxZoom: 14,
+        ),
+        name: _destination?.name ?? tr('Trajet', 'Trip'),
+        onProgress: (percent) {
+          if (mounted) _showOfflineStatus('${tr('Carte hors ligne', 'Offline map')} : ${percent.round()} %');
+        },
+      );
       if (mounted) _showOfflineStatus(_offlineDone);
     } catch (e) {
       if (mounted) _showOfflineStatus('${tr('Téléchargement impossible', 'Download failed')} : ${safeError(e)}');
@@ -2283,10 +2324,39 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         DrivingPace.current.stats.isEmpty,
       );
 
+  static const _linePadding = EdgeInsets.symmetric(horizontal: 12);
+
+  /// Settings about one subject, on one block under its title.
+  Widget _settingsGroup(BuildContext context, String title, List<Widget> children) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(6, 16, 6, 6),
+          child: Text(title,
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurfaceVariant)),
+        ),
+        Material(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(Look.cardRadius - 4),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+          ),
+        ),
+      ],
+    );
+  }
+
   void _openSettings() {
     final before = _routeSettings();
     showModalBottomSheet<void>(
       context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.9),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheet) {
           void update(VoidCallback f) {
@@ -2294,18 +2364,42 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             setSheet(() {});
           }
 
+          Widget choice<T>(String title, List<(T, IconData?, String)> choices, T selected, ValueChanged<T> onChanged) =>
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  PillChoice<T>(
+                    height: 44,
+                    background: Theme.of(ctx).colorScheme.outlineVariant,
+                    choices: choices,
+                    selected: selected,
+                    onChanged: onChanged,
+                  ),
+                ]),
+              );
+
           return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(tr('Réglages', 'Settings'), style: Theme.of(ctx).textTheme.titleLarge),
-                Text(tr('Mode Balade (petites routes)', 'Scenic mode (small roads)')),
-                Text(
-                  '${tr('Détour max accepté', 'Max detour accepted')} : '
-                  '${_detourPercent == 0 ? tr('aucun', 'none') : '+$_detourPercent % ${tr('du trajet le plus rapide', 'of the fastest route')}'}',
+                Padding(
+                  padding: const EdgeInsets.only(left: 4),
+                  child: Text(tr('Réglages', 'Settings'),
+                      style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700)),
                 ),
+                _settingsGroup(ctx, tr('Mode Balade', 'Scenic mode'), [
+                  ListTile(
+                    contentPadding: _linePadding,
+                    leading: const IconTile(Icons.landscape),
+                    title: Text(tr('Détour max accepté', 'Max detour accepted')),
+                    subtitle: Text(_detourPercent == 0
+                        ? tr('Aucun', 'None')
+                        : '+$_detourPercent % ${tr('du trajet le plus rapide', 'of the fastest route')}'),
+                  ),
                 Slider(
                   value: _detourPercent.toDouble(),
                   min: 0,
@@ -2315,66 +2409,42 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   onChanged: (v) => update(() => _detourPercent = v.round()),
                   onChangeEnd: (v) => _settings.setDetourPercent(v.round()),
                 ),
-                const SizedBox(height: 8),
-                Text(tr('Thème de la carte', 'Map theme')),
-                const SizedBox(height: 8),
-                SegmentedButton<String>(
-                  segments: [
-                    const ButtonSegment(
-                      value: 'auto',
-                      label: Text('Auto'),
-                      icon: Icon(Icons.brightness_auto),
-                    ),
-                    ButtonSegment(
-                      value: 'light',
-                      label: Text(tr('Clair', 'Light')),
-                      icon: const Icon(Icons.light_mode),
-                    ),
-                    ButtonSegment(
-                      value: 'dark',
-                      label: Text(tr('Sombre', 'Dark')),
-                      icon: const Icon(Icons.dark_mode),
-                    ),
-                  ],
-                  selected: {_themeMode},
-                  onSelectionChanged: (v) {
-                    update(() => _themeMode = v.first);
-                    _settings.setThemeMode(v.first);
-                  },
-                ),
-                const SizedBox(height: 12),
-                Text(tr('Vue pendant le trajet', 'View during a trip')),
-                const SizedBox(height: 8),
-                SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment(value: false, label: Text('2D'), icon: Icon(Icons.map_outlined)),
-                    ButtonSegment(value: true, label: Text('3D'), icon: Icon(Icons.view_in_ar)),
-                  ],
-                  selected: {_threeD},
-                  onSelectionChanged: (v) {
-                    update(() => _threeD = v.first);
-                    _settings.setMap3d(v.first);
-                    if (_navigating) _updateDriveCamera();
-                  },
-                ),
-                const SizedBox(height: 12),
-                Text(tr('Langue', 'Language')),
-                const SizedBox(height: 8),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'auto', label: Text('Auto'), icon: Icon(Icons.phone_iphone)),
-                    ButtonSegment(value: 'fr', label: Text('Français')),
-                    ButtonSegment(value: 'en', label: Text('English')),
-                  ],
-                  selected: {L10n.choice},
-                  onSelectionChanged: (v) {
-                    update(() => L10n.apply(v.first));
-                    _settings.setLanguage(v.first);
-                  },
-                ),
+                ]),
+                _settingsGroup(ctx, tr('Affichage', 'Display'), [
+                  choice<String>(tr('Thème', 'Theme'), [
+                    ('auto', Icons.brightness_auto, 'Auto'),
+                    ('light', Icons.light_mode, tr('Clair', 'Light')),
+                    ('dark', Icons.dark_mode, tr('Sombre', 'Dark')),
+                  ], _themeMode, (v) {
+                    update(() => _themeMode = v);
+                    _settings.setThemeMode(v);
+                  }),
+                  choice<bool>(tr('Vue de la carte', 'Map view'), const [
+                    (false, Icons.map_outlined, '2D'),
+                    (true, Icons.view_in_ar, '3D'),
+                  ], _threeD, (v) {
+                    update(() => _threeD = v);
+                    _settings.setMap3d(v);
+                    if (_navigating) {
+                      _updateDriveCamera();
+                    } else if (_plan == null) {
+                      _map?.animateCamera(CameraUpdate.tiltTo(_homeTilt));
+                    }
+                  }),
+                  choice<String>(tr('Langue', 'Language'), const [
+                    ('auto', null, 'Auto'),
+                    ('fr', null, 'Français'),
+                    ('en', null, 'English'),
+                  ], L10n.choice, (v) {
+                    update(() => L10n.apply(v));
+                    _settings.setLanguage(v);
+                  }),
+                ]),
+                _settingsGroup(ctx, tr('Sur la carte', 'On the map'), [
                 SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(tr('Bouchons et routes barrées sur la carte', 'Jams and closed roads on the map')),
+                  contentPadding: _linePadding,
+                  secondary: const IconTile(Icons.traffic),
+                  title: Text(tr('Bouchons et routes barrées', 'Jams and closed roads')),
                   value: _trafficLayer,
                   onChanged: (v) {
                     update(() => _trafficLayer = v);
@@ -2387,8 +2457,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   },
                 ),
                 SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(tr('Zones de danger sur la carte', 'Danger zones on the map')),
+                  contentPadding: _linePadding,
+                  secondary: const IconTile(Icons.warning_rounded),
+                  title: Text(tr('Zones de danger', 'Danger zones')),
                   value: _dangerLayer,
                   onChanged: (v) {
                     update(() => _dangerLayer = v);
@@ -2397,8 +2468,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     if (_styleReady && map != null) MapOverlays.setDangerVisible(map, _dangerLinesVisible);
                   },
                 ),
+                ]),
+                _settingsGroup(ctx, tr('Trajets', 'Trips'), [
                 SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
+                  contentPadding: _linePadding,
+                  secondary: const IconTile(Icons.toll),
                   title: Text(tr('Tenir compte du prix des péages', 'Take toll prices into account')),
                   subtitle: Text(tr('Un péage doit faire gagner assez de temps : 1 € = ${secondsPerEuro ~/ 60} min',
                       'A toll must save enough time: €1 = ${secondsPerEuro ~/ 60} min')),
@@ -2409,7 +2483,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   },
                 ),
                 SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
+                  contentPadding: _linePadding,
+                  secondary: const IconTile(Icons.timer),
                   title: Text(tr('Apprendre mes temps de trajet', 'Learn my driving times')),
                   subtitle: Text(_paceText(DrivingPace.current)),
                   value: DrivingPace.current.enabled,
@@ -2433,9 +2508,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       _paceRecorder.take();
                     },
                   ),
+                ]),
+                _settingsGroup(ctx, tr('Autres', 'Other'), [
                 ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.thumbs_up_down),
+                  contentPadding: _linePadding,
+                  leading: const IconTile(Icons.thumbs_up_down),
                   title: Text(tr('Routes notées', 'Rated roads')),
                   subtitle: Text(tr('Jolies ou moches, à envoyer après le trajet', 'Pretty or dull, to send after the trip')),
                   trailing: const Icon(Icons.chevron_right),
@@ -2444,8 +2521,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   )),
                 ),
                 ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.key),
+                  contentPadding: _linePadding,
+                  leading: const IconTile(Icons.key),
                   title: Text(tr('Clé TomTom', 'TomTom key')),
                   subtitle: Text(Config.tomtomKey.isEmpty
                       ? tr('Aucune : pas de trafic en direct', 'None: no live traffic')
@@ -2456,6 +2533,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     if (ctx.mounted) setSheet(() {});
                   },
                 ),
+                ]),
               ],
             ),
           );
@@ -2473,11 +2551,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final theme = _night
-        ? ThemeData.dark(useMaterial3: true)
-        : ThemeData.light(useMaterial3: true);
+    if (Look.night.value != _night) {
+      // Settings, dialogs and the other screens follow the map.
+      WidgetsBinding.instance.addPostFrameCallback((_) => Look.night.value = _night);
+    }
     return Theme(
-      data: theme,
+      data: Look.theme(night: _night),
       child: Scaffold(
         resizeToAvoidBottomInset: false,
         body: Stack(
@@ -2488,7 +2567,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ), // reload the style when switching day/night
               styleString: Demo.enabled
                   ? Demo.style(_night)
-                  : (_night ? Config.styleNight : Config.styleDay),
+                  : MapStyle(_night).json(),
               // The map is rebuilt on every day/night switch (possibly while
               // driving), so start from the current position, not a fixed
               // point, and keep following the car when navigating.
@@ -2496,14 +2575,21 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 target: _position == null
                     ? LatLng(Config.defaultPosition.lat, Config.defaultPosition.lon)
                     : LatLng(_position!.lat, _position!.lon),
-                zoom: _navigating ? (_driveView?.zoom ?? 16) : (_position == null ? 8 : 13),
-                tilt: _navigating ? (_driveView?.tilt ?? 0) : 0,
+                zoom: _navigating ? (_driveView?.zoom ?? 16) : (_position == null ? 8 : _homeZoom),
+                tilt: _navigating ? (_driveView?.tilt ?? 0) : (_position == null ? 0 : _homeTilt),
               ),
               // Compass below the search bar / guidance banner, not under it.
               // Our own compass (below), same on iPhone and in the web preview.
               compassEnabled: false,
               myLocationEnabled: !Demo.enabled,
               myLocationRenderMode: MyLocationRenderMode.gps,
+              // The car: the orange arrow of the app icon on a round ground.
+              myLocationStyle: MyLocationStyle(
+                fillColor: _night ? Look.onOrange : Colors.white,
+                bearingColor: Look.orange,
+                accuracyColor: Look.orange,
+                pulseEnabled: false,
+              ),
               myLocationTrackingMode: _navigating && _following
                   ? MyLocationTrackingMode.trackingGps
                   : MyLocationTrackingMode.none,
@@ -2542,32 +2628,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             // Kept for the whole zone, under the red alert when both show.
             if (_navigating && _zoneText != null && !_tripSearch)
               Positioned(
-                top: MediaQuery.of(context).padding.top + (_alertText == null ? 130 : 196),
-                left: 24,
+                top: MediaQuery.of(context).padding.top + (_alertText == null ? 118 : 176),
+                left: 12,
                 right: _bannerRight,
-                child: Material(
-                  color: const Color(dangerZoneColor),
-                  borderRadius: BorderRadius.circular(12),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.warning_amber_rounded, color: Colors.white),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _zoneText!,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                child: MapBanner(color: const Color(dangerZoneColor), text: _zoneText!),
               ),
             if (_navigating && !_following) _buildRecenterButton(),
             if (_navigating && !_tripSearch) _buildTripSearchButton(),
@@ -2580,10 +2644,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     MediaQuery.of(context).padding.top +
                     (_navigating ? 200 : 80),
                 child: Material(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(Look.blockRadius),
                   elevation: 4,
                   child: Padding(
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.all(14),
                     child: Text(_offlineStatus!),
                   ),
                 ),
@@ -2630,7 +2694,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   )
                 else ...[
                   const SizedBox(width: 16),
-                  const Icon(Icons.search),
+                  const Icon(Icons.search, color: Look.orange),
                 ],
                 Expanded(
                   child: TextField(
@@ -2742,6 +2806,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                         size: 18,
                       ),
                       label: Text(_homeLabel),
+                      backgroundColor: Theme.of(context).colorScheme.surface,
+                      elevation: 3,
                       onPressed: _onHomeTap,
                     ),
                   ),
@@ -2751,6 +2817,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       child: ActionChip(
                         avatar: const Icon(Icons.star, size: 18),
                         label: Text(f.name),
+                        backgroundColor: Theme.of(context).colorScheme.surface,
+                        elevation: 3,
                         onPressed: () => _selectDestination(f),
                       ),
                     ),
@@ -2764,43 +2832,47 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   /// Last searched destinations, shown while the search field is focused.
   Widget _buildRecent() {
-    return Card(
-      margin: const EdgeInsets.only(top: 8),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.5,
-        ),
-        child: ListView(
-          shrinkWrap: true,
-          padding: EdgeInsets.zero,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(
-                tr('Destinations récentes', 'Recent destinations'),
-                style: Theme.of(context).textTheme.labelLarge,
-              ),
-            ),
-            for (final r in _recent)
-              ListTile(
-                dense: true,
-                leading: const Icon(Icons.history),
-                title: Text(r.name),
-                subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
-                onTap: () {
-                  _addRecent(r);
-                  _selectDestination(r);
-                },
-                trailing: IconButton(
-                  icon: const Icon(Icons.close, size: 18),
-                  tooltip: tr('Retirer', 'Remove'),
-                  onPressed: () async {
-                    final list = await _recentStore.remove(r);
-                    if (mounted) setState(() => _recent = list);
-                  },
+    // Part of the search field: elsewhere, a click takes the focus away, and
+    // the list would vanish before the click ends (computers, web preview).
+    return TextFieldTapRegion(
+      child: Card(
+        margin: const EdgeInsets.only(top: 8),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.5,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: Text(
+                  tr('Destinations récentes', 'Recent destinations'),
+                  style: Theme.of(context).textTheme.labelLarge,
                 ),
               ),
-          ],
+              for (final r in _recent)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.history),
+                  title: Text(r.name),
+                  subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
+                  onTap: () {
+                    _addRecent(r);
+                    _selectDestination(r);
+                  },
+                  trailing: IconButton(
+                    icon: const Icon(Icons.close, size: 18),
+                    tooltip: tr('Retirer', 'Remove'),
+                    onPressed: () async {
+                      final list = await _recentStore.remove(r);
+                      if (mounted) setState(() => _recent = list);
+                    },
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -2816,9 +2888,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// under the finger when an alert comes up.
   Widget _buildTripSearch() {
     final g = _guidance;
+    final scheme = Look.theme(night: _night).colorScheme;
+    final alert = _alertText != null || _zoneText != null;
     final color = _alertText != null
-        ? const Color(0xFFE53935)
-        : Color(_zoneText != null ? dangerZoneColor : 0xFF1E88E5);
+        ? Look.alert
+        : _zoneText != null
+            ? const Color(dangerZoneColor)
+            : scheme.surface;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -2826,14 +2902,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
           child: Material(
             color: color,
-            borderRadius: BorderRadius.circular(12),
+            elevation: 4,
+            borderRadius: BorderRadius.circular(20),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Row(children: [
-                SizedBox.square(
-                  dimension: 40,
-                  child: Center(child: ManeuverArrow(g?.next, size: 24, roundaboutSize: 40)),
-                ),
+                ManeuverTile(g?.next, size: 40),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -2841,7 +2915,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     '${_alertText ?? _zoneText ?? g?.next?.message ?? ''}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                    style: TextStyle(
+                        color: alert ? Colors.white : scheme.onSurface, fontSize: 16, fontWeight: FontWeight.w600),
                   ),
                 ),
               ]),
@@ -2872,28 +2947,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   Widget _buildAlert() {
     return Positioned(
-      top: MediaQuery.of(context).padding.top + 130,
-      left: 24,
+      top: MediaQuery.of(context).padding.top + 118,
+      left: 12,
       right: _bannerRight,
-      child: Material(
-        color: const Color(0xFFE53935),
-        borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              const Icon(Icons.warning_amber_rounded, color: Colors.white),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  _alertText!,
-                  style: const TextStyle(color: Colors.white, fontSize: 16),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+      child: MapBanner(color: Look.alert, text: _alertText!),
     );
   }
 
@@ -2954,6 +3011,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         : null;
     final speed = (_speedKmh ?? 0).round();
     final over = limit != null && speed > limit;
+    final scheme = Look.theme(night: _night).colorScheme;
     return Positioned(
       left: 16,
       bottom:
@@ -2965,28 +3023,27 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             shape: const CircleBorder(),
             elevation: 6,
             // Explicit colours: this context is above the map's day/night theme.
-            color: over
-                ? const Color(0xFFE53935)
-                : (_night ? const Color(0xFF263238) : Colors.white),
+            color: over ? Look.alert : scheme.surface,
             child: SizedBox(
-              width: 68,
-              height: 68,
+              width: 74,
+              height: 74,
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(
                     '$speed',
                     style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                      color: over || _night ? Colors.white : Colors.black,
+                      fontSize: 29,
+                      height: 1.05,
+                      fontWeight: FontWeight.w700,
+                      color: over ? Colors.white : scheme.onSurface,
                     ),
                   ),
                   Text(
                     'km/h',
                     style: TextStyle(
                       fontSize: 11,
-                      color: over || _night ? Colors.white70 : Colors.black54,
+                      color: over ? Colors.white : scheme.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -3175,24 +3232,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,
-            child: SegmentedButton<RouteMode>(
-              showSelectedIcon: false,
-              segments: [
-                ButtonSegment(
-                  value: RouteMode.normal,
-                  label: Text(_modeName(RouteMode.normal)),
-                  icon: const Icon(Icons.directions_car),
-                ),
-                ButtonSegment(
-                  value: RouteMode.chill,
-                  label: Text(_modeName(RouteMode.chill)),
-                  icon: const Icon(Icons.landscape),
-                ),
+            child: PillChoice<RouteMode>(
+              choices: [
+                (RouteMode.normal, Icons.directions_car, _modeName(RouteMode.normal)),
+                (RouteMode.chill, Icons.landscape, _modeName(RouteMode.chill)),
               ],
-              selected: {_mode},
-              onSelectionChanged: _loading
-                  ? null
-                  : (v) => _switchMode(v.first),
+              selected: _mode,
+              onChanged: _loading ? null : _switchMode,
             ),
           ),
           // Same height with and without: nothing moves under the finger.
@@ -3249,7 +3295,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
+            height: 54,
             child: FilledButton.icon(
+              style: FilledButton.styleFrom(textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
               onPressed: _loading && !_firstShown ? null : _startNavigation,
               icon: const Icon(Icons.navigation),
               label: Text(tr('Démarrer', 'Start')),
@@ -3300,7 +3348,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       height: _stopLineHeight,
       child: Row(
         children: [
-          const Icon(Icons.location_on, size: 20, color: Color(0xFFFF9100)),
+          const Icon(Icons.location_on, size: 20, color: Look.orange),
           const SizedBox(width: 6),
           Expanded(
             child: Text('${tr('Étape', 'Stop')}$time · ${stop.name}', maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -3319,7 +3367,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Widget _buildStopRow(int i, Place stop) {
     return Row(
       children: [
-        const Icon(Icons.location_on, size: 20, color: Color(0xFFFF9100)),
+        const Icon(Icons.location_on, size: 20, color: Look.orange),
         const SizedBox(width: 6),
         Expanded(child: Text(stop.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
         if (i == 0 && _stops.length > 1)
@@ -3364,24 +3412,22 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             visualDensity: VisualDensity.compact,
             onPressed: _loading ? null : _openPlaceSearch,
           ),
-        if (_mode == RouteMode.chill)
-          SegmentedButton<bool>(
-            showSelectedIcon: false,
-            style: const ButtonStyle(
-              visualDensity: VisualDensity.compact,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            segments: [
-              ButtonSegment(value: true, label: Text(tr('Sans péage', 'No tolls'))),
-              ButtonSegment(value: false, label: Text(tr('Mix autoroute', 'Motorway mix'))),
-            ],
-            selected: {_avoid.tolls},
-            onSelectionChanged:
-                _loading ? null : (v) => _setAvoid(_avoid.copyWith(tolls: v.first, motorways: false)),
-          )
-        else
+        if (_mode != RouteMode.chill)
           chip(tr('Sans péage', 'No tolls'), _avoid.tolls, (v) => _avoid.copyWith(tolls: v)),
         chip(tr('Sans ferry', 'No ferries'), _avoid.ferries, (v) => _avoid.copyWith(ferries: v)),
+        if (_mode == RouteMode.chill)
+          SizedBox(
+            width: double.infinity,
+            child: PillChoice<bool>(
+              height: 40,
+              choices: [
+                (true, null, tr('Sans péage', 'No tolls')),
+                (false, null, tr('Mix autoroute', 'Motorway mix')),
+              ],
+              selected: _avoid.tolls,
+              onChanged: _loading ? null : (v) => _setAvoid(_avoid.copyWith(tolls: v, motorways: false)),
+            ),
+          )
       ],
     );
   }
@@ -3392,7 +3438,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     // Exactly one card is "fastest", even when two are within a minute.
     final fastest = options.reduce((a, b) => b.travelTimeSeconds < a.travelTimeSeconds ? b : a);
     final best = fastest.travelTimeSeconds;
-    final scheme = Theme.of(context).colorScheme;
+    final scheme = Look.theme(night: _night).colorScheme;
     return Row(
       children: [
         for (var i = 0; i < options.length; i++) ...[
@@ -3404,17 +3450,15 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               final extra = o.travelTimeSeconds - best;
               final motorway = (o.motorwayShare * 100).round();
               return InkWell(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(Look.blockRadius),
                 onTap: () => _chooseRoute(o),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    color: selected ? const Color(0xFF33CCFF).withValues(alpha: 0.18) : null,
-                    border: Border.all(
-                      color: selected ? const Color(0xFF33CCFF) : scheme.outlineVariant,
-                      width: selected ? 2 : 1,
-                    ),
+                    borderRadius: BorderRadius.circular(Look.blockRadius),
+                    color: selected ? scheme.primaryContainer : scheme.surfaceContainerHighest,
+                    // Same width when not selected: the text does not move.
+                    border: Border.all(color: selected ? Look.orange : Colors.transparent, width: 2.5),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -3463,13 +3507,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     padding: const EdgeInsets.all(12),
     child: Material(
       elevation: 8,
-      borderRadius: BorderRadius.circular(20),
+      borderRadius: BorderRadius.circular(Look.cardRadius),
       child: Padding(padding: const EdgeInsets.all(16), child: child),
     ),
   );
 }
 
-/// North needle (red) and south needle (grey), with an "N".
+/// North needle (orange) and south needle (grey), with an "N".
 class _CompassPainter extends CustomPainter {
   final bool night;
   const _CompassPainter({required this.night});
@@ -3488,12 +3532,12 @@ class _CompassPainter extends CustomPainter {
       ..lineTo(c.dx + r * 0.32, c.dy)
       ..lineTo(c.dx - r * 0.32, c.dy)
       ..close();
-    canvas.drawPath(north, Paint()..color = const Color(0xFFE53935));
-    canvas.drawPath(south, Paint()..color = night ? const Color(0xFFB0BEC5) : const Color(0xFF90A4AE));
+    canvas.drawPath(north, Paint()..color = Look.orange);
+    canvas.drawPath(south, Paint()..color = Look.theme(night: night).colorScheme.onSurfaceVariant);
     final tp = TextPainter(
       text: TextSpan(
         text: 'N',
-        style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: night ? Colors.white : Colors.black87),
+        style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Look.theme(night: night).colorScheme.onSurface),
       ),
       textDirection: TextDirection.ltr,
     )..layout();

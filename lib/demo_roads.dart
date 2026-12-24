@@ -38,6 +38,49 @@ class DemoRoads {
 
   static DemoRoads? get loaded => _loaded;
 
+  /// Parks, and buildings of the centre with their height `h`, as GeoJSON
+  /// (web/preview/city.json, made from IGN data by
+  /// tool/preview/ign_buildings.mjs); empty when the file is missing.
+  static Future<({Map<String, dynamic> parks, Map<String, dynamic> buildings})> loadCity() => _city ??= () async {
+        var j = const <String, dynamic>{};
+        try {
+          final res = await http.get(Uri.base.resolve('preview/city.json'));
+          if (res.statusCode == 200) j = jsonDecode(res.body) as Map<String, dynamic>;
+        } catch (_) {
+          // the streets are enough
+        }
+        final parks = j['parks'] as List? ?? const [], buildings = j['buildings'] as List? ?? const [];
+        return (
+          parks: _polygons([for (final p in parks) (0, p as List)]),
+          buildings: _polygons([for (final b in buildings) ((b as List).first as int, b.sublist(1))]),
+        );
+      }();
+  static Future<({Map<String, dynamic> parks, Map<String, dynamic> buildings})>? _city;
+
+  /// Rings stored as a first point then differences, in 1e-5 degrees.
+  static Map<String, dynamic> _polygons(List<(int, List)> rings) => {
+        'type': 'FeatureCollection',
+        'features': [
+          for (final (height, flat) in rings)
+            {
+              'type': 'Feature',
+              'properties': {'h': height},
+              'geometry': {
+                'type': 'Polygon',
+                'coordinates': [_ring(flat)],
+              },
+            },
+        ],
+      };
+
+  static List<List<double>> _ring(List flat) {
+    var x = 0, y = 0;
+    return [
+      for (var i = 0; i + 1 < flat.length; i += 2)
+        [(x += flat[i] as int) / 1e5, (y += flat[i + 1] as int) / 1e5],
+    ];
+  }
+
   static DemoRoads parse(Map<String, dynamic> j) {
     List<LatLon> pts(List flat) => [
           for (var i = 0; i + 1 < flat.length; i += 2)

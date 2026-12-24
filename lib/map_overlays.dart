@@ -1,9 +1,11 @@
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import 'config.dart';
 import 'geo.dart';
+import 'look.dart';
 
 /// What the map shows without any trip: danger zones at the bottom, then
 /// jams and closed roads. Routes are drawn above all of it.
@@ -162,7 +164,7 @@ class MapOverlays {
       LineLayerProperties(
         lineColor: const [
           'match', ['get', 'magnitude'],
-          1, '#FB8C00',
+          1, '#F2726A', // orange belongs to the interface
           2, '#E53935',
           3, '#8E0000',
           '#E53935',
@@ -217,4 +219,36 @@ class MapOverlays {
       );
     }
   }
+}
+
+/// The car on the map: the arrow of the app icon on a round ground, 46 points
+/// wide at 3 pixels per point. PNG.
+Future<Uint8List> carImage({required bool night}) async {
+  const size = 138.0;
+  final recorder = ui.PictureRecorder();
+  final canvas = ui.Canvas(recorder);
+  const centre = ui.Offset(size / 2, size / 2);
+  canvas.drawCircle(centre, 62, ui.Paint()..color = night ? const ui.Color(0xFF212121) : const ui.Color(0xFFFFFFFF));
+  canvas.drawCircle(
+    centre,
+    62,
+    ui.Paint()
+      ..style = ui.PaintingStyle.stroke
+      ..strokeWidth = 7
+      ..color = Look.orange,
+  );
+  for (final (side, color) in const [(-1, ui.Color(0xFFE65100)), (1, Look.orange)]) {
+    canvas.drawPath(
+      ui.Path()
+        ..moveTo(size / 2, 23)
+        ..lineTo(size / 2 + side * 38, 103)
+        ..lineTo(size / 2, 85)
+        ..close(),
+      ui.Paint()..color = color,
+    );
+  }
+  final image = await recorder.endRecording().toImage(size.toInt(), size.toInt());
+  final png = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
+  return png!.buffer.asUint8List();
 }

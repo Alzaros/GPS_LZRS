@@ -6,12 +6,15 @@ import 'package:share_plus/share_plus.dart';
 
 import 'geo.dart';
 import 'i18n.dart';
+import 'look.dart';
 import 'services/road_marks.dart';
 
-const _prettyColor = Color(0xFF2E7D32), _dullColor = Color(0xFF6D4C41);
+/// Pretty in the app's orange, dull in charcoal.
+const _prettyColor = Look.orange, _dullColor = Color(0xFF4A464C);
 
 /// One button while driving: a tap offers "Jolie" or "Moche" for the road
-/// just driven. Without an answer the choice closes by itself.
+/// just driven. The cross closes the choice; without an answer it closes by
+/// itself.
 class RoadMarkButton extends StatefulWidget {
   final RoadMarkStore store;
 
@@ -81,7 +84,7 @@ class _RoadMarkButtonState extends State<RoadMarkButton> {
         child: FilledButton.icon(
           style: FilledButton.styleFrom(
             backgroundColor: color,
-            foregroundColor: Colors.white,
+            foregroundColor: color == _prettyColor ? Look.onOrange : Colors.white,
             elevation: 6,
             padding: small ? const EdgeInsets.symmetric(horizontal: 12) : null,
             textStyle: TextStyle(fontSize: small ? 15 : 18, fontWeight: FontWeight.w600),
@@ -95,16 +98,31 @@ class _RoadMarkButtonState extends State<RoadMarkButton> {
   @override
   Widget build(BuildContext context) {
     if (_asked != null) {
-      return IntrinsicWidth(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _big(tr('Jolie', 'Pretty'), Icons.thumb_up, _prettyColor, () => _answer(true)),
-            const SizedBox(height: 10),
-            _big(tr('Moche', 'Dull'), Icons.thumb_down, _dullColor, () => _answer(false)),
-          ],
-        ),
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IntrinsicWidth(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _big(tr('Jolie', 'Pretty'), Icons.thumb_up, _prettyColor, () => _answer(true)),
+                const SizedBox(height: 10),
+                _big(tr('Moche', 'Dull'), Icons.thumb_down, _dullColor, () => _answer(false)),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          // Opened by mistake. Beside the answers: with the phone on its
+          // side there is no room above them.
+          FloatingActionButton.small(
+            heroTag: 'road-mark-close',
+            tooltip: tr('Fermer sans noter', 'Close without rating'),
+            foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
+            onPressed: _show,
+            child: const Icon(Icons.close),
+          ),
+        ],
       );
     }
     if (_saved case final saved?) {
@@ -240,7 +258,7 @@ class _RoadMarksScreenState extends State<RoadMarksScreen> {
                           for (final m in marks)
                             ListTile(
                               leading: Icon(m.pretty ? Icons.thumb_up : Icons.thumb_down,
-                                  color: m.pretty ? _prettyColor : _dullColor),
+                                  color: m.pretty ? _prettyColor : Theme.of(context).colorScheme.onSurfaceVariant),
                               title: Text(m.place),
                               subtitle: Text(
                                   '${m.pretty ? tr('Jolie', 'Pretty') : tr('Moche', 'Dull')} · ${_when(m.time)}'),
