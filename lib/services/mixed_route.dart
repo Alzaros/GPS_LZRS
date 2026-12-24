@@ -150,7 +150,9 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
       // The joining point is not an arrival.
       for (final m in a.maneuvers)
         if (!m.maneuver.startsWith('ARRIVE')) m,
-      for (final m in b.maneuvers) m.moved((meters) => meters + offset),
+      // A roundabout under way where [b] starts may be entered elsewhere by [a].
+      for (final m in b.maneuvers)
+        (m.offsetMeters <= 0 ? m.withoutExit() : m).moved((meters) => meters + offset),
     ],
     traffic: [
       ...a.traffic,
@@ -165,6 +167,10 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
     motorwayRanges: [
       ...a.motorwayRanges,
       for (final r in b.motorwayRanges) (r.$1 + offset, r.$2 + offset),
+    ],
+    tollRanges: [
+      ...a.tollRanges,
+      for (final r in b.tollRanges) (r.$1 + offset, r.$2 + offset),
     ],
   )
     ..ownEngine = true

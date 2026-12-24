@@ -91,6 +91,14 @@ void main() {
     expect(joined.exitMeters, closeTo(exit + r.cumulated.last, 0.1));
   });
 
+  test('a route cut and joined inside a roundabout shows no exit number', () {
+    final (pts, exit) = roundabout(0);
+    final r = route(pts, [Maneuver(280, 'ROUNDABOUT_CROSS', 'ring', roundaboutExit: 2, exitMeters: exit)]);
+    final before = sliceRoute(r, 0, 300)!, after = sliceRoute(r, 300, r.cumulated.last)!;
+    expect(before.maneuvers.single.roundaboutExit, isNull);
+    expect(joinRoutes(before, after).maneuvers.map((m) => m.roundaboutExit), everyElement(isNull));
+  });
+
   testWidgets('drawn for roundabouts only, without a number when unknown', (tester) async {
     Future<void> show(Maneuver m) => tester.pumpWidget(MaterialApp(
         home: Center(child: ManeuverArrow(m, size: 44, roundaboutSize: 80))));
