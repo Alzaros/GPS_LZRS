@@ -17,11 +17,13 @@ import 'i18n.dart';
 import 'maneuver_arrow.dart';
 import 'map_overlays.dart';
 import 'navigation.dart';
+import 'road_marks.dart';
 import 'route_line.dart';
 import 'services/driving_pace.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
+import 'services/road_marks.dart';
 import 'services/routing.dart';
 import 'services/safe_error.dart';
 import 'services/alert_sound.dart';
@@ -204,6 +206,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Learns the driver's own pace; [_fixTime] is the time of the last GPS fix.
   final _paceRecorder = PaceRecorder();
   DateTime? _fixTime;
+
+  /// Roads rated pretty or dull by the driver, in Chill.
+  final _roadMarks = RoadMarkStore();
+  final _trail = DrivenTrail();
   double _fixAccuracy = 0;
 
   // The trip is kept on the phone while it lasts. Found again at startup,
@@ -430,6 +436,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     }
     if (first) _checkInterrupted();
     if (_navigating) {
+      if (p.accuracy <= Config.roughFixMeters) _trail.add(_position!);
       _updateGuidance();
       if (_navigating) _updateDriveCamera();
     }
@@ -1101,6 +1108,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   /// What a trip remembers from its departure.
   void _beginTrip(RoutePlan? plan) {
+    _trail.clear();
     _offRouteCount = 0;
     _navStart = DateTime.now();
     _plannedSeconds = plan?.chosen.travelTimeSeconds ?? 0;
@@ -1748,6 +1756,23 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Rates the road just driven: above the speed, or beside it when the phone
+  /// is on its side.
+  Widget _buildRoadMarkButton() {
+    final screen = MediaQuery.of(context);
+    final wide = screen.size.width > screen.size.height;
+    return Positioned(
+      left: screen.padding.left + (wide ? 160 : 16),
+      bottom: screen.padding.bottom + (wide ? 130 : 212),
+      child: RoadMarkButton(store: _roadMarks, stretch: () => _trail.stretch),
+    );
+  }
+
+  Future<({String? road, String? town})> _locateMark(RoadMark mark) async => (
+        road: mark.roadName ?? await _engine?.roadName(mark.road),
+        town: mark.town ?? await _geocoding.townAt(mark.road[mark.road.length ~/ 2]),
+      );
+
   void _recenter() {
     setState(() => _following = true);
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
@@ -2189,6 +2214,16 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.thumbs_up_down),
+                  title: Text(tr('Routes notées', 'Rated roads')),
+                  subtitle: Text(tr('Jolies ou moches, à envoyer après le trajet', 'Pretty or dull, to send after the trip')),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(ctx).push(MaterialPageRoute<void>(
+                    builder: (_) => RoadMarksScreen(store: _roadMarks, locate: _locateMark),
+                  )),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.key),
                   title: Text(tr('Clé TomTom', 'TomTom key')),
                   subtitle: Text(Config.tomtomKey.isEmpty
@@ -2315,6 +2350,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ),
             if (_navigating && !_following) _buildRecenterButton(),
             if (_navigating && !_tripSearch) _buildTripSearchButton(),
+            if (_navigating && !_tripSearch && _mode == RouteMode.chill) _buildRoadMarkButton(),
             if (_offlineStatus != null)
               Positioned(
                 left: 24,
