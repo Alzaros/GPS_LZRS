@@ -225,8 +225,11 @@ class OfflineRouter {
 
     final maneuvers = <Maneuver>[];
     final raw = (leg['maneuvers'] as List).cast<Map<String, dynamic>>();
+    var elapsed = 0.0;
     for (var i = 0; i < raw.length; i++) {
       final m = raw[i];
+      final seconds = elapsed;
+      elapsed += (m['time'] as num?)?.toDouble() ?? 0;
       final type = (m['type'] as num).toInt();
       if (type == _roundaboutExit || type == _start || type == _startRight || type == _startLeft) continue;
       final next = i + 1 < raw.length ? raw[i + 1] : null;
@@ -234,6 +237,7 @@ class OfflineRouter {
         at((m['begin_shape_index'] as num).toInt()),
         maneuverName(type, m, next),
         m['instruction'] as String? ?? '',
+        seconds,
       ));
     }
 

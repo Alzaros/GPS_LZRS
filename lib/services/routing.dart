@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -7,6 +8,7 @@ import '../config.dart';
 import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
+import 'driving_pace.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
 import 'signals.dart';
@@ -17,7 +19,10 @@ class Maneuver {
   final double offsetMeters;
   final String maneuver; // e.g. TURN_LEFT, ROUNDABOUT_RIGHT, KEEP_LEFT
   final String message;
-  const Maneuver(this.offsetMeters, this.maneuver, this.message);
+
+  /// Forecast driving time from the route start to here, when known.
+  final double? seconds;
+  const Maneuver(this.offsetMeters, this.maneuver, this.message, [this.seconds]);
 }
 
 /// A slowed-down stretch (jam, accident, road works) along the route.
@@ -73,7 +78,13 @@ class RouteResult {
   final String label;
   final List<LatLon> points;
   final List<double> cumulated;
-  final int travelTimeSeconds;
+
+  /// Travel time as given by TomTom (or by our engine without traffic).
+  final int forecastSeconds;
+
+  /// [forecastSeconds] corrected by the driver's own pace (see [applyPace]):
+  /// the time shown, and the one routes are compared on.
+  int travelTimeSeconds;
   final int trafficDelaySeconds;
   final double lengthMeters;
   final double motorwayMeters;
@@ -115,7 +126,24 @@ class RouteResult {
     this.speedLimits = const [],
     this.motorwayRanges = const [],
     List<double>? cumulated,
-  }) : cumulated = cumulated ?? cumulativeDistances(points);
+  })  : forecastSeconds = travelTimeSeconds,
+        cumulated = cumulated ?? cumulativeDistances(points);
+
+  /// Where the forecast time is spent along the route.
+  late final TimeProfile profile = TimeProfile.of(this);
+  DrivingPace? _pace;
+
+  /// Corrects the travel time with the driver's [pace]. For live times only:
+  /// the pace is learned against them, not against our engine's.
+  void applyPace(DrivingPace pace) {
+    if (!pace.enabled || profile.pieces.isEmpty) return;
+    _pace = pace;
+    travelTimeSeconds = profile.between(0, cumulated.last, pace).round();
+  }
+
+  /// Driving time left from [along] meters.
+  int secondsLeft(double along) =>
+      cumulated.isEmpty ? 0 : profile.between(along, cumulated.last, _pace).round();
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
 
@@ -676,6 +704,7 @@ class RoutingService {
             )
           : r;
       return out
+        ..applyPace(DrivingPace.current) // again: the speed limits may be new
         ..ownEngine = true
         ..liveTraffic = true
         ..majorRoadMeters = own.majorRoadMeters;
@@ -861,6 +890,7 @@ class RoutingService {
         (m['routeOffsetInMeters'] as num?)?.toDouble() ?? 0,
         (m['maneuver'] as String? ?? '').toUpperCase(),
         m['message'] as String? ?? '',
+        (m['travelTimeInSeconds'] as num?)?.toDouble(),
       ));
     }
 
@@ -877,7 +907,7 @@ class RoutingService {
       speedLimits: speedLimits,
       motorwayRanges: motorwayRanges,
       cumulated: cumulated,
-    );
+    )..applyPace(DrivingPace.current);
   }
 }
 
@@ -983,6 +1013,7 @@ RouteResult? remainingRoute(RouteResult route, double along) {
   final points = sliceLine(route.points, route.cumulated, from, total);
   if (points.length < 2) return null;
   final share = total == 0 ? 0.0 : (total - from) / total;
+  final driven = route.profile.between(0, from);
   double shift(double m) => (m - from).clamp(0.0, total).toDouble();
   final motorways = [
     for (final r in route.motorwayRanges)
@@ -991,14 +1022,16 @@ RouteResult? remainingRoute(RouteResult route, double along) {
   return RouteResult(
     label: route.label,
     points: points,
-    travelTimeSeconds: (route.travelTimeSeconds * share).round(),
+    travelTimeSeconds: (route.forecastSeconds - driven).round(),
     trafficDelaySeconds: route.trafficDelaySeconds,
     lengthMeters: total - from,
     motorwayMeters: motorways.fold(0.0, (s, r) => s + r.$2 - r.$1),
     hasToll: route.hasToll,
     maneuvers: [
       for (final m in route.maneuvers)
-        if (m.offsetMeters > from) Maneuver(shift(m.offsetMeters), m.maneuver, m.message),
+        if (m.offsetMeters > from)
+          Maneuver(shift(m.offsetMeters), m.maneuver, m.message,
+              m.seconds == null ? null : math.max(0, m.seconds! - driven)),
     ],
     traffic: [
       for (final t in route.traffic)
