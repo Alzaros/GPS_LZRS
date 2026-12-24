@@ -241,11 +241,15 @@ class OfflineRouter {
     var major = 0.0;
     var hasToll = summary['has_toll'] == true;
     final motorwayRanges = <(double, double)>[];
+    final tollRanges = <(double, double)>[];
     final speedLimits = <SpeedLimitSection>[];
     for (final e in (attributes?['edges'] as List? ?? const []).cast<Map<String, dynamic>>()) {
       final start = at((e['begin_shape_index'] as num?)?.toInt() ?? 0);
       final end = at((e['end_shape_index'] as num?)?.toInt() ?? 0);
-      if (e['toll'] == true) hasToll = true;
+      if (e['toll'] == true) {
+        hasToll = true;
+        _extend(tollRanges, start, end);
+      }
       if (e['road_class'] == 'motorway') {
         motorway += end - start;
         _extend(motorwayRanges, start, end);
@@ -275,6 +279,7 @@ class OfflineRouter {
       traffic: const [],
       speedLimits: speedLimits,
       motorwayRanges: motorwayRanges,
+      tollRanges: tollRanges,
     );
     return result
       ..ownEngine = true
