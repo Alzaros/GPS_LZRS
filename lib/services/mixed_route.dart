@@ -196,7 +196,10 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
       // The joining point is not an arrival.
       for (final m in a.maneuvers)
         if (!m.maneuver.startsWith('ARRIVE')) m,
-      for (final m in b.maneuvers) Maneuver(m.offsetMeters + offset, m.maneuver, m.message),
+      // A roundabout under way where [b] starts may be entered elsewhere by [a].
+      for (final m in b.maneuvers)
+        (m.offsetMeters <= 0 ? m.withoutExit() : m)
+            .moved((meters) => meters + offset, laterBy: a.travelTimeSeconds.toDouble()),
     ],
     traffic: [
       ...a.traffic,

@@ -14,9 +14,11 @@ import 'demo_roads.dart';
 import 'drive_camera.dart';
 import 'geo.dart';
 import 'i18n.dart';
+import 'maneuver_arrow.dart';
 import 'map_overlays.dart';
 import 'navigation.dart';
 import 'route_line.dart';
+import 'services/driving_pace.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
@@ -28,6 +30,8 @@ import 'services/offline_auto.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
+import 'services/trip_store.dart';
+import 'services/trip_watch.dart';
 import 'tomtom_key_dialog.dart';
 
 class MapScreen extends StatefulWidget {
@@ -190,6 +194,19 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   DateTime? _navStart;
   int _plannedSeconds = 0;
 
+  /// Learns the driver's own pace; [_fixTime] is the time of the last GPS fix.
+  final _paceRecorder = PaceRecorder();
+  DateTime? _fixTime;
+
+  // The trip is kept on the phone while it lasts. Found again at startup,
+  // it was cut short: [_interrupted] is offered until the driver answers.
+  final _tripStore = TripStore();
+  final _tripWatch = TripWatch();
+  Timer? _keepTripTimer;
+  SavedTrip? _interrupted;
+  bool _resuming = false;
+  String? _resumeError;
+
   @override
   void initState() {
     super.initState();
@@ -211,6 +228,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _positionSub?.cancel();
     _rerouteTimer?.cancel();
+    _keepTripTimer?.cancel();
     _nightTimer?.cancel();
     _demoTimer?.cancel();
     _debounce?.cancel();
@@ -233,8 +251,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final recent = await _recentStore.load();
+    final interrupted = await _tripStore.interrupted(DateTime.now());
     if (!mounted) return;
     setState(() {
+      if (_destination == null) _interrupted = interrupted;
       _mode = mode;
       _detourMinutes = detour;
       _trafficLayer = traffic;
@@ -248,6 +268,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _searchFocus.addListener(() {
       if (mounted) setState(() {});
     });
+    if (!_navigating) _tripWatch.stop(); // the card says it from now on
+    _checkInterrupted();
     if (Demo.enabled) return; // no downloads in the web preview
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
@@ -382,6 +404,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   void _onPosition(Position p) {
     final first = _position == null;
     _position = LatLon(p.latitude, p.longitude);
+    _fixTime = p.timestamp;
     final speed = p.speed >= 0 ? p.speed * 3.6 : null;
     // The course is noise at walking pace: keep none rather than a wrong one.
     _heading = (speed ?? 0) >= 10 && p.heading >= 0 ? p.heading : null;
@@ -391,6 +414,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13),
       );
     }
+    if (first) _checkInterrupted();
     if (_navigating) {
       _updateGuidance();
       if (_navigating) _updateDriveCamera();
@@ -762,6 +786,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Future<void> _selectDestination(Place place) async {
     if (_navigating) return _previewNext(place);
     FocusScope.of(context).unfocus();
+    if (_interrupted != null) _forgetInterrupted();
     setState(() {
       _tollSaverOn = false;
       _tollDismissed = false;
@@ -847,6 +872,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _searchCtrl.text = place.name;
       _beginTrip(plan);
     });
+    _keepTrip();
     await _applyPlan(plan);
     _computeTollPlan();
   }
@@ -1033,6 +1059,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
+    _keepTrip();
+    _keepTripTimer?.cancel();
+    _keepTripTimer = Timer.periodic(TripWatch.every, (_) => _keepTrip());
     _updateGuidance();
   }
 
@@ -1058,7 +1087,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   void _stopNavigation() {
+    _learnPace();
+    _paceRecorder.stop();
     _rerouteTimer?.cancel();
+    _keepTripTimer?.cancel();
+    _tripStore.clear();
+    _tripWatch.stop();
     WakelockPlus.disable().catchError((_) {});
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
     if (_tripSearch) _closeTripSearch();
@@ -1078,6 +1112,152 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _alertTimer?.cancel();
     _listenPosition(); // no GPS in the background without a trip
     _drawRoute();
+  }
+
+  // ------------------------------------------------- Trip cut short
+
+  /// Writes down the trip under way, and that the app is still alive.
+  void _keepTrip() {
+    final to = _destination, start = _navStart;
+    if (!_navigating || to == null || start == null) return;
+    _tripStore.save(SavedTrip(
+      destination: to,
+      mode: _mode,
+      avoids: _avoids,
+      startedAt: start,
+      lastSeen: DateTime.now(),
+      plannedSeconds: _plannedSeconds,
+      latestArrival: _latestArrival,
+      tollPlan: _tollSaverOn ? _tollPlan : null,
+      tollAlerted: _tollAlerted,
+    ));
+    _tripWatch.keepAlive(to.name);
+  }
+
+  void _forgetInterrupted() {
+    _tripStore.clear();
+    setState(() {
+      _interrupted = null;
+      _resuming = false;
+      _resumeError = null;
+    });
+  }
+
+  /// Called once the position and the saved trip may both be known: drops a
+  /// trip that had in fact arrived, or goes on with a "Reprendre" tapped
+  /// before the first GPS fix.
+  void _checkInterrupted() {
+    final trip = _interrupted;
+    if (trip == null || _position == null) return;
+    if (!trip.worthResuming(DateTime.now(), _position)) {
+      _forgetInterrupted();
+    } else if (_resuming) {
+      _resumeTrip();
+    }
+  }
+
+  /// Leaves again for the same destination, from here, with the same mode
+  /// and options. Departure time and forecast stay those of the whole trip.
+  Future<void> _resumeTrip() async {
+    final trip = _interrupted;
+    if (trip == null) return;
+    setState(() {
+      _resuming = true;
+      _resumeError = null;
+    });
+    final from = _position;
+    if (from == null) return; // _checkInterrupted goes on at the first fix
+    final latest = trip.latestArrival;
+    final RoutePlan plan;
+    try {
+      plan = await _routing.plan(
+        from,
+        trip.destination.position,
+        mode: trip.mode,
+        maxDetourMinutes: _detourMinutes,
+        avoid: trip.avoids[trip.mode] ?? const RouteAvoid(),
+        heading: _heading,
+        arriveWithinSeconds: trip.mode == RouteMode.chill && latest != null
+            ? math.max(0, latest.difference(DateTime.now()).inSeconds)
+            : null,
+        tollAware: _tollAware,
+      );
+    } catch (e) {
+      if (mounted && _resuming && identical(_interrupted, trip)) {
+        setState(() {
+          _resuming = false;
+          _resumeError = e.toString();
+        });
+      }
+      return;
+    }
+    // Cancelled, or another destination picked meanwhile.
+    if (!mounted || !_resuming || !identical(_interrupted, trip)) return;
+    setState(() {
+      _interrupted = null;
+      _resuming = false;
+      _destination = trip.destination;
+      _searchCtrl.text = trip.destination.name;
+      _mode = trip.mode;
+      _avoids = trip.avoids;
+      _tollPlan = trip.tollPlan;
+      _tollSaverOn = trip.tollPlan != null;
+      _tollAlerted.addAll(trip.tollAlerted);
+      _plan = plan;
+    });
+    _startNavigation();
+    if (!_navigating) return; // already there
+    _navStart = trip.startedAt;
+    _plannedSeconds = trip.plannedSeconds;
+    _latestArrival = latest ?? _latestArrival;
+    _keepTrip();
+    _tellQuota();
+    await _applyPlan(plan);
+  }
+
+  Widget _buildResume(SavedTrip trip) {
+    final ago = DateTime.now().difference(trip.lastSeen).inSeconds;
+    return _sheet(
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            tr('Reprendre le trajet ?', 'Resume the trip?'),
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(trip.destination.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          Text(
+            _resumeError ??
+                (!_resuming
+                    ? (ago < 60
+                        ? tr("Interrompu à l'instant", 'Interrupted just now')
+                        : tr('Interrompu il y a ${formatDuration(ago)}', 'Interrupted ${formatDuration(ago)} ago'))
+                    : _position == null
+                        ? tr('En attente du GPS…', 'Waiting for GPS…')
+                        : tr('Calcul du trajet…', 'Calculating route…')),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(onPressed: _forgetInterrupted, child: Text(tr('Non merci', 'No thanks'))),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: _resuming ? null : _resumeTrip,
+                icon: _resuming
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.navigation),
+                label: Text(tr('Reprendre', 'Resume')),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   /// Arrival summary: real trip time against the forecast at departure.
@@ -1111,14 +1291,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// Remaining time on the current route, from the share of distance left.
+  /// Remaining time on the current route.
   int _remainingSeconds() {
     final r = _plan?.chosen;
     final g = _guidance;
-    if (r == null || g == null || r.lengthMeters == 0) {
-      return r?.travelTimeSeconds ?? 0;
-    }
-    return (r.travelTimeSeconds * g.remainingMeters / r.lengthMeters).round();
+    if (r == null) return 0;
+    return g == null ? r.travelTimeSeconds : r.secondsLeft(g.alongMeters);
   }
 
   void _acceptProposal() {
@@ -1248,6 +1426,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     setState(() => _mode = mode);
     _latestArrival = null; // set again from the new mode's route
     _settings.setRouteMode(mode.name);
+    _keepTrip();
     _rerouteTimer?.cancel();
     final every = _mode == RouteMode.fast
         ? const Duration(minutes: 1)
@@ -1280,6 +1459,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     }
     _guidedRoute = route;
     _drawLines();
+    _recordPace(pos, route, g);
 
     if (g.remainingMeters < 30) {
       _beep();
@@ -1295,6 +1475,44 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _checkAlerts(g, route);
     _checkDangerZones(g);
     _checkTollStops();
+  }
+
+  void _recordPace(LatLon pos, RouteResult route, GuidanceState g) {
+    final time = _fixTime;
+    if (Demo.enabled || time == null || !DrivingPace.current.enabled) return;
+    _paceRecorder.add(pos, time, route,
+        along: g.alongMeters, distanceToRoute: g.distanceToRoute, speedKmh: _speedKmh);
+    // Saved along the way: iOS may close the app before the arrival.
+    if (_paceRecorder.measuredSeconds >= 900) _learnPace();
+  }
+
+  void _learnPace() {
+    final measured = _paceRecorder.take();
+    if (measured.isEmpty) return;
+    DrivingPace.current
+      ..learn(measured)
+      ..save();
+  }
+
+  /// "Learned from 3 h 20 of driving: town +8 %, road -2 %, motorway 0 %".
+  String _paceText(DrivingPace pace) {
+    if (!pace.enabled) return tr('Temps TomTom, sans correction', 'TomTom times, not corrected');
+    if (pace.learnedSeconds < 60) {
+      return tr('Rien d\'appris pour l\'instant. Tout reste sur ce téléphone.',
+          'Nothing learned yet. Everything stays on this phone.');
+    }
+    String kind(RoadKind k, String name) {
+      final percent = ((pace.factor(k) - 1) * 100).round();
+      return '$name ${percent > 0 ? '+' : ''}$percent %';
+    }
+
+    final kinds = [
+      kind(RoadKind.town, tr('ville', 'town')),
+      kind(RoadKind.country, tr('route', 'road')),
+      kind(RoadKind.motorway, tr('autoroute', 'motorway')),
+    ].join(', ');
+    return tr('Temps corrigés d\'après ${formatDuration(pace.learnedSeconds.round())} de conduite\u00A0: $kinds',
+        'Times corrected from ${formatDuration(pace.learnedSeconds.round())} of driving: $kinds');
   }
 
   /// Sound alert when approaching a reported slowdown on the route.
@@ -1893,6 +2111,31 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     _settings.setTollAware(v);
                   },
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(tr('Apprendre mes temps de trajet', 'Learn my driving times')),
+                  subtitle: Text(_paceText(DrivingPace.current)),
+                  value: DrivingPace.current.enabled,
+                  onChanged: (v) {
+                    update(() => DrivingPace.current.enabled = v);
+                    DrivingPace.current.save();
+                    if (!v) {
+                      _paceRecorder
+                        ..stop()
+                        ..take();
+                    }
+                  },
+                ),
+                if (DrivingPace.current.stats.isNotEmpty)
+                  TextButton.icon(
+                    icon: const Icon(Icons.restart_alt),
+                    label: Text(tr('Oublier ce qui est appris', 'Forget what was learned')),
+                    onPressed: () {
+                      update(DrivingPace.current.stats.clear);
+                      DrivingPace.current.save();
+                      _paceRecorder.take();
+                    },
+                  ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.key),
@@ -2044,6 +2287,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       _buildNext(next)
                     else if (_navigating && _proposal != null)
                       _buildProposal(_proposal!),
+                    if (_interrupted case final trip? when !_navigating) _buildResume(trip),
                     _buildBottom(),
                   ],
                 ),
@@ -2275,7 +2519,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               child: Row(children: [
-                Icon(maneuverIcon(g?.next?.maneuver), color: Colors.white),
+                SizedBox.square(
+                  dimension: 40,
+                  child: Center(child: ManeuverArrow(g?.next, size: 24, roundaboutSize: 40)),
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -2296,62 +2543,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildNavigationTop() {
-    final g = _guidance;
-    // Compact banner at the top, like Waze: it must never grow with the screen.
     return Align(
       alignment: Alignment.topCenter,
       child: Padding(
-      padding: const EdgeInsets.all(12),
-      child: Material(
-        color: const Color(0xFF1E88E5),
-        borderRadius: BorderRadius.circular(16),
-        elevation: 6,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          child: Row(
-            children: [
-              Icon(
-                maneuverIcon(g?.next?.maneuver),
-                color: Colors.white,
-                size: 44,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      g == null
-                          ? '…'
-                          : formatDistance(
-                              g.distanceToNext
-                                  .clamp(0, double.infinity)
-                                  .toDouble(),
-                            ),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 26,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    if (g?.next?.message.isNotEmpty ?? false)
-                      Text(
-                        g!.next!.message,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+        padding: const EdgeInsets.all(12),
+        child: NavigationBanner(_guidance),
       ),
     );
   }
@@ -2549,8 +2745,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
     if (_navigating) {
       final remaining = _guidance?.remainingMeters ?? r.lengthMeters;
-      final ratio = r.lengthMeters == 0 ? 0 : remaining / r.lengthMeters;
-      final secs = (r.travelTimeSeconds * ratio).round();
+      final secs = _remainingSeconds();
       final eta = DateTime.now().add(Duration(seconds: secs));
       return _sheet(
         Row(

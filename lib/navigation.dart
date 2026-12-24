@@ -24,16 +24,28 @@ class GuidanceState {
     final proj = _locate(position, route, lastAlong);
     final total = route.cumulated.isEmpty ? 0.0 : route.cumulated.last;
     Maneuver? next;
-    for (final m in route.maneuvers) {
+    var nextAt = total;
+    for (var i = 0; i < route.maneuvers.length; i++) {
+      final m = route.maneuvers[i];
       // Small margin so we don't skip the maneuver currently being made.
       if (m.offsetMeters > proj.alongMeters + 5) {
         next = m;
+        nextAt = m.offsetMeters;
+        break;
+      }
+      // Inside a roundabout, its exit is what comes next, unless another
+      // instruction starts before it.
+      final exit = m.exitMeters;
+      final following = i + 1 < route.maneuvers.length ? route.maneuvers[i + 1].offsetMeters : total;
+      if (exit != null && exit > proj.alongMeters && following >= exit) {
+        next = m;
+        nextAt = exit;
         break;
       }
     }
     return GuidanceState(
       next: next,
-      distanceToNext: next == null ? total - proj.alongMeters : next.offsetMeters - proj.alongMeters,
+      distanceToNext: nextAt - proj.alongMeters,
       remainingMeters: (total - proj.alongMeters).clamp(0, double.infinity).toDouble(),
       distanceToRoute: proj.distanceToLine,
       alongMeters: proj.alongMeters,
