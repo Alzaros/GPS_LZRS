@@ -13,7 +13,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:valhalla_router/valhalla_router.dart';
 
 import 'live_reroute_test.dart' show line, needsKey;
-import 'offline_routing_test.dart' show encodePolyline6;
 
 /// A trip of [minutes] with a toll, on its own road unless [lat] is 46.
 RouteResult trip(int minutes, {double toll = 0, double lat = 46.02, int delay = 0}) =>
@@ -182,7 +181,7 @@ void main() {
     Future<RoutePlan> plan(double freeKmh, bool aware) => RoutingService(
             MockClient((_) async => http.Response('', 503)), null, OfflineRouter(TollEngine(freeKmh: freeKmh)), null,
             TollSaverService(const []))
-        .plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 0, alternatives: true, tollAware: aware);
+        .plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0, alternatives: true, tollAware: aware);
 
     test('takes the free road when the toll is not worth it', () async {
       final p = await plan(122, true); // about 6 min for 12 EUR
@@ -201,7 +200,7 @@ void main() {
       const far = LatLon(46, 3.2); // ~247 km, 30 EUR: worth 60 min
       final p = await RoutingService(MockClient((_) async => http.Response('', 503)), null,
               OfflineRouter(TollEngine(freeKmh: 105)), null, TollSaverService(const []))
-          .plan(from, far, mode: RouteMode.fast, maxDetourMinutes: 0, alternatives: true, tollAware: true);
+          .plan(from, far, mode: RouteMode.fast, maxDetourPercent: 0, alternatives: true, tollAware: true);
       expect(p.extraSeconds, lessThanOrEqualTo(maxTollLoss(p.fastest.travelTimeSeconds)));
       expect(p.chosen.toll!.euros, greaterThan(1));
     });

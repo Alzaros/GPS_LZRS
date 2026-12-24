@@ -98,7 +98,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   // Settings
   RouteMode _mode = RouteMode.normal;
-  int _detourMinutes = Config.defaultDetourMinutes;
+  int _detourPercent = Config.defaultDetourPercent;
   bool _threeD = true;
   bool _trafficLayer = true;
   bool _dangerLayer = true;
@@ -243,7 +243,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   Future<void> _loadSettings() async {
     final mode = RouteMode.fromName(await _settings.routeMode());
-    final detour = await _settings.detourMinutes(Config.defaultDetourMinutes);
+    final detour = await _settings.detourPercent(Config.defaultDetourPercent);
     final traffic = await _settings.trafficLayer();
     final danger = await _settings.dangerLayer();
     final tollAware = await _settings.tollAware();
@@ -256,7 +256,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     setState(() {
       if (_destination == null) _interrupted = interrupted;
       _mode = mode;
-      _detourMinutes = detour;
+      _detourPercent = detour;
       _trafficLayer = traffic;
       _dangerLayer = danger;
       _tollAware = tollAware;
@@ -841,7 +841,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         from,
         place.position,
         mode: _mode,
-        maxDetourMinutes: _detourMinutes,
+        maxDetourPercent: _detourPercent,
         avoid: _avoid,
         heading: _heading,
         tollAware: _tollAware,
@@ -932,7 +932,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           from,
           to.position,
           mode: _mode,
-          maxDetourMinutes: _detourMinutes,
+          maxDetourPercent: _detourPercent,
           avoid: _avoid,
           heading: _heading,
           tollAware: _tollAware,
@@ -944,7 +944,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           from,
           to.position,
           mode: mode,
-          maxDetourMinutes: _detourMinutes,
+          maxDetourPercent: _detourPercent,
           avoidFor: (m) => _avoids[m] ?? const RouteAvoid(),
           tollAware: _tollAware,
         );
@@ -1082,7 +1082,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   DateTime? _chillDeadline(RoutePlan? plan) {
     if (_mode != RouteMode.chill || plan == null) return null;
     final allowed = math.max(
-        jamAwareSeconds(plan.fastest) + _detourMinutes * 60, jamAwareSeconds(plan.chosen));
+        chillLimitSeconds(plan.fastest, _detourPercent), jamAwareSeconds(plan.chosen));
     return DateTime.now().add(Duration(seconds: allowed));
   }
 
@@ -1174,7 +1174,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         from,
         trip.destination.position,
         mode: trip.mode,
-        maxDetourMinutes: _detourMinutes,
+        maxDetourPercent: _detourPercent,
         avoid: trip.avoids[trip.mode] ?? const RouteAvoid(),
         heading: _heading,
         arriveWithinSeconds: trip.mode == RouteMode.chill && latest != null
@@ -1356,7 +1356,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         start,
         to.position,
         mode: _mode,
-        maxDetourMinutes: _detourMinutes,
+        maxDetourPercent: _detourPercent,
         avoid: _avoid,
         heading: _heading,
         arriveWithinSeconds: _mode == RouteMode.chill && latest != null
@@ -2007,16 +2007,16 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 Text(tr('Mode Chill (petites routes)', 'Chill mode (small roads)')),
                 Text(
                   '${tr('Détour max accepté', 'Max detour accepted')} : '
-                  '${_detourMinutes == 0 ? tr('aucun', 'none') : '+$_detourMinutes min'}',
+                  '${_detourPercent == 0 ? tr('aucun', 'none') : '+$_detourPercent % ${tr('du trajet le plus rapide', 'of the fastest route')}'}',
                 ),
                 Slider(
-                  value: _detourMinutes.toDouble(),
+                  value: _detourPercent.toDouble(),
                   min: 0,
-                  max: 30,
-                  divisions: 6,
-                  label: '+$_detourMinutes min',
-                  onChanged: (v) => update(() => _detourMinutes = v.round()),
-                  onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
+                  max: 100,
+                  divisions: 10,
+                  label: '+$_detourPercent %',
+                  onChanged: (v) => update(() => _detourPercent = v.round()),
+                  onChangeEnd: (v) => _settings.setDetourPercent(v.round()),
                 ),
                 const SizedBox(height: 8),
                 Text(tr('Thème de la carte', 'Map theme')),
@@ -3054,6 +3054,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       )),
                       if (o.hasToll && (o.toll?.euros ?? 0) > 0)
                         Opacity(opacity: 0.75, child: Text(_tollText(o), style: const TextStyle(fontSize: 12))),
+                      if (o.scenery?.prettiness case final pretty?)
+                        Opacity(opacity: 0.75, child: Text(
+                          tr('jolie à ${(pretty * 100).round()} %', '${(pretty * 100).round()} % scenic'),
+                          style: const TextStyle(fontSize: 12),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        )),
                       if (motorway >= 5)
                         Opacity(opacity: 0.75, child: Text(
                           '$motorway % ${tr('autoroute', 'motorway')}',

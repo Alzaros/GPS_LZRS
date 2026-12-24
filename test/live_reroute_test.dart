@@ -13,7 +13,6 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:valhalla_router/valhalla_router.dart';
 
-import 'offline_routing_test.dart' show encodePolyline6;
 
 const needsKey = String.fromEnvironment('TOMTOM_KEY') == '' ? 'needs --dart-define=TOMTOM_KEY=test' : false;
 
@@ -199,11 +198,11 @@ void main() {
 
     test('Chill mixes small roads and motorway within the slider', () async {
       final e = MapEngine();
-      final plan = await service(e).plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 30, alternatives: true);
+      final plan = await service(e).plan(from, to, mode: RouteMode.chill, maxDetourPercent: 50, alternatives: true);
       final fast = plan.fastest.travelTimeSeconds;
       expect(plan.fastest.motorwayShare, closeTo(1, 0.01));
       expect(plan.chosen.motorwayShare, inExclusiveRange(0.2, 0.8));
-      expect(plan.chosen.travelTimeSeconds, inInclusiveRange(fast + 20 * 60, fast + 30 * 60));
+      expect(plan.chosen.travelTimeSeconds, inInclusiveRange(fast * 1.3, fast * 1.5));
       // One arrival only, offsets going forward.
       expect(plan.chosen.maneuvers.where((m) => m.maneuver == 'ARRIVE'), hasLength(1));
       // Small roads all the way stay among the choices.
@@ -211,24 +210,35 @@ void main() {
       expect(e.requests.any((r) => ((r['locations'] as List).first as Map).containsKey('heading')), isTrue);
     });
 
+    test('the detour is a share of the trip; while driving, what is left of it', () async {
+      final e = MapEngine();
+      final fast = (await service(e).plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0)).chosen;
+      expect(chillLimitSeconds(fast, 40), closeTo(fast.travelTimeSeconds * 1.4, 1));
+      // More time left than the share of the remaining way: it stays usable.
+      final left = (fast.travelTimeSeconds * 1.5).round();
+      final plan = await service(e)
+          .plan(from, to, mode: RouteMode.chill, maxDetourPercent: 10, arriveWithinSeconds: left);
+      expect(plan.chosen.travelTimeSeconds, inInclusiveRange(fast.travelTimeSeconds * 1.15, left));
+    });
+
     test('Chill without the mix never uses a motorway', () async {
       final plan = await service(MapEngine()).plan(from, to,
-          mode: RouteMode.chill, maxDetourMinutes: 30, avoid: const RouteAvoid(motorways: true));
+          mode: RouteMode.chill, maxDetourPercent: 30, avoid: const RouteAvoid(motorways: true));
       expect(plan.chosen.motorwayMeters, 0);
       expect(plan.extraSeconds, greaterThan(30 * 60)); // compared with the real fastest
     });
 
     test('Chill allowance already spent: the fastest way', () async {
       final e = MapEngine();
-      final fast = (await service(e).plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 0)).chosen;
+      final fast = (await service(e).plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0)).chosen;
       final plan = await service(e).plan(from, to,
-          mode: RouteMode.chill, maxDetourMinutes: 30, arriveWithinSeconds: fast.travelTimeSeconds);
+          mode: RouteMode.chill, maxDetourPercent: 30, arriveWithinSeconds: fast.travelTimeSeconds);
       expect(plan.chosen.travelTimeSeconds, fast.travelTimeSeconds);
     });
 
     test('every Normal choice is within 15 % of the fastest', () async {
       final plan =
-          await service(MapEngine(calmKmh: 90)).plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 30, alternatives: true);
+          await service(MapEngine(calmKmh: 90)).plan(from, to, mode: RouteMode.normal, maxDetourPercent: 30, alternatives: true);
       expect(plan.options.length, greaterThan(1));
       for (final r in plan.options) {
         expect(r.travelTimeSeconds, lessThanOrEqualTo(plan.fastest.travelTimeSeconds * 1.15 + 1));
@@ -237,7 +247,7 @@ void main() {
 
     test('the car direction is sent to the engine', () async {
       final e = MapEngine();
-      await service(e).plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 0, heading: 359.7);
+      await service(e).plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0, heading: 359.7);
       final start = (e.requests.last['locations'] as List).first as Map;
       expect(start['heading'], 0);
       expect(start['heading_tolerance'], 60);
@@ -291,7 +301,7 @@ void main() {
 
   test('PlatformException from the engine is a missing route, not a crash', () async {
     final service = RoutingService(MockClient((_) async => http.Response('', 503)), null, OfflineRouter(_Broken()));
-    await expectLater(service.plan(const LatLon(46, 0), const LatLon(46, 0.1), mode: RouteMode.chill, maxDetourMinutes: 30),
+    await expectLater(service.plan(const LatLon(46, 0), const LatLon(46, 0.1), mode: RouteMode.chill, maxDetourPercent: 30),
         throwsA(isA<RoutingException>()));
   });
 }

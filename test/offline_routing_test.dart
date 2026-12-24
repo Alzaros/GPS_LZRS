@@ -73,28 +73,6 @@ Map<String, dynamic> trip({required double seconds, required double km, LatLon v
   };
 }
 
-String encodePolyline6(List<LatLon> points) {
-  final out = StringBuffer();
-  var lastLat = 0, lastLon = 0;
-  void write(int v) {
-    var n = v < 0 ? ~(v << 1) : v << 1;
-    while (n >= 0x20) {
-      out.writeCharCode((0x20 | (n & 0x1f)) + 63);
-      n >>= 5;
-    }
-    out.writeCharCode(n + 63);
-  }
-
-  for (final p in points) {
-    final lat = (p.lat * 1e6).round(), lon = (p.lon * 1e6).round();
-    write(lat - lastLat);
-    write(lon - lastLon);
-    lastLat = lat;
-    lastLon = lon;
-  }
-  return out.toString();
-}
-
 String tomtomRoute(int seconds, double lat, {int delay = 0}) => jsonEncode({
       'routes': [
         {
@@ -226,12 +204,14 @@ void main() {
       });
       final client = MockClient((_) async => http.Response('TomTom unavailable', 503));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourPercent: 20);
       expect(plan.fastest.travelTimeSeconds, 3000);
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
-      // Shortest-distance reference + 3 fastest + 4 Chill variants.
-      expect(engine.requests.length, 8);
+      // Shortest-distance reference + 3 fastest + 4 Chill variants, then the
+      // search for a prettier way: the dull line is told, nothing better.
+      expect(engine.requests.where((r) => !r.containsKey('linear_cost_factors')).length, 9);
+      expect(engine.requests.last['linear_cost_factors'], isNotEmpty);
     });
 
     test('never more than twice the shortest distance', () async {
@@ -243,7 +223,7 @@ void main() {
       });
       final client = MockClient((_) async => http.Response('TomTom unavailable', 503));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 20);
+      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourPercent: 50);
       expect(plan.chosen.lengthMeters, 45000);
       expect(plan.alternatives.any((r) => r.lengthMeters > 50000), isFalse);
     });
@@ -272,7 +252,7 @@ void main() {
             200);
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 500);
       expect(tomtomCalls, 1);
@@ -282,7 +262,7 @@ void main() {
       final engine = OddEngine();
       final client = MockClient((_) async => http.Response(tomtomRoute(500, 46.0), 200));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 500);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -294,7 +274,7 @@ void main() {
         return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200); // live: 35 min
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.fast, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 2100);
       expect(plan.chosen.liveTraffic, isTrue);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -306,7 +286,7 @@ void main() {
         return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200);
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 2100);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -320,7 +300,7 @@ void main() {
         return http.Response(tomtomRoute(900, 46.0, delay: 120), 200);
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 900);
       expect(plan.chosen.liveTraffic, isTrue);
       expect(plan.chosen.ownEngine, isTrue);
@@ -332,7 +312,7 @@ void main() {
       final service = RoutingService(
           MockClient((_) async => http.Response('{"routes": []}', 200)), null, OfflineRouter(engine));
       await expectLater(
-          service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 0), throwsA(isA<RoutingException>()));
+          service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 0), throwsA(isA<RoutingException>()));
       expect(engine.requests, isEmpty);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
   });
@@ -379,7 +359,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 1500);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.normal, maxDetourMinutes: 10);
+          mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 1500);
       expect(jamAwareSeconds(plan.chosen), lessThan(1800));
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -392,7 +372,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 1000);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.chill, maxDetourMinutes: 10);
+          mode: RouteMode.chill, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 1000);
       final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));
       expect(((avoided['costing_options'] as Map)['auto'] as Map)['use_highways'], 0.0);
@@ -406,7 +386,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 720);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.fast, maxDetourMinutes: 10);
+          mode: RouteMode.fast, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 720);
       expect(plan.chosen.ownEngine, isTrue);
       final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));

@@ -10,11 +10,11 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
   - Rapide: our fastest route, plus a variant that leaves out the streets TomTom reports as jammed or closed on it (TomTom Traffic Incidents, used per request and never stored), compete with TomTom's live-traffic alternatives; live travel time and toll price decide, then the traffic-light tie-break. This finds the empty side streets around a jam. Routes with no toll or only a part of it compete too.
   - Normal: fewer toll motorways and kilometres, never more than 15 % longer than Rapide.
   - In every mode, minutes stuck in traffic count double when comparing routes (better to drive 10 more minutes than wait 10 in a jam), and when the chosen route is jammed, a variant avoiding the jammed streets is tried.
-  - Chill: small roads within the detour slider. When small roads all the way take too long, a mix is chosen: the longest small-road part that fits, then the motorway (or the reverse), e.g. Niort to Saintes on small roads, then the A10.
+  - Chill: small roads within the detour slider. When small roads all the way take too long, a mix is chosen: small roads then the motorway (or the reverse), e.g. Niort to Saintes on small roads, then the A10, whichever has the most pretty road within the slider. Bends, woods, water and villages are favoured, endless straight lines avoided (`ScenicTaste` in `lib/services/scenic.dart` holds every weight): the engine's route is judged piece by piece, its dull pieces are declared slower and it is asked again until nothing prettier is worth the time.
 - **Route modes**, picked on the route card before each trip (last choice remembered):
   - **Rapide**: best travel time with live traffic for its toll price, any road; TomTom alternatives compared.
   - **Normal**: balanced route with live traffic, at most 15 % longer than Rapide (`routeType=eco` when TomTom chooses the roads).
-  - **Chill**: small roads, at most N minutes more than the real fastest route, motorway included (slider in settings, 0 to 30 min, default 30). "Mix autoroute" (on by default) allows a motorway part; off means small roads only, however long.
+  - **Chill**: small roads, at most N % longer than the real fastest route, motorway included (slider in settings, 0 to 100 %, default 40). "Mix autoroute" (on by default) allows a motorway part; off means small roads only, however long.
   - Travel times always use legal speeds. Unpaved roads are always avoided.
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Leaving the route recalculates at once, in the direction the car is driving.
 - **Sound alerts**: jams, road works, closures reported on the route. The beep mixes with music (ducks it briefly) and keeps working with the screen locked or another app in front (background location + audio).
@@ -73,4 +73,4 @@ flutter test --dart-define=TOMTOM_KEY=test
 flutter run --dart-define=TOMTOM_KEY=<your key>
 ```
 
-Data: © OpenStreetMap contributors and Overture Maps Foundation (ODbL), APRR and AREA tariffs and the Ministère de l'Intérieur camera list from data.gouv.fr (Licence Ouverte 2.0), ASF tariffs published by VINCI Autoroutes, live traffic © TomTom.
+Data: © OpenStreetMap contributors and Overture Maps Foundation (ODbL), APRR and AREA tariffs and the Ministère de l'Intérieur camera list from data.gouv.fr (Licence Ouverte 2.0), ASF tariffs published by VINCI Autoroutes, live traffic © TomTom. Woods, water and towns used by Chill: © ESA WorldCover project 2021, contains modified Copernicus Sentinel data (CC BY 4.0), prepared by `tool/scenic/build_nature_grid.py`.

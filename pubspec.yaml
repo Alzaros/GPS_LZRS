@@ -71,6 +71,7 @@ flutter:
   assets:
     - assets/sounds/
     - assets/danger_lines.json
+    - assets/nature_grid.bin.gz
     - assets/tolls/asf_class1.json
     - assets/tolls/aprr_class1.json
     - assets/tolls/area_class1.json
