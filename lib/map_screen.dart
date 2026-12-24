@@ -667,6 +667,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       await _drawDemoCar();
     }
     await _drawRoute();
+    // Map rebuilt (day/night switch, new key) before departure: the whole trip
+    // again. Not sooner: a map that has no size yet cannot frame anything.
+    final shown = _plan;
+    if (shown != null && !_navigating && mounted && identical(map, _map)) {
+      await _optional(() => _fitRoute(shown.chosen));
+    }
   }
 
   /// The jammed parts of [r] (TomTom traffic sections with a delay), in
@@ -2576,7 +2582,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     ? LatLng(Config.defaultPosition.lat, Config.defaultPosition.lon)
                     : LatLng(_position!.lat, _position!.lon),
                 zoom: _navigating ? (_driveView?.zoom ?? 16) : (_position == null ? 8 : _homeZoom),
-                tilt: _navigating ? (_driveView?.tilt ?? 0) : (_position == null ? 0 : _homeTilt),
+                tilt: _navigating ? (_driveView?.tilt ?? 0) : (_position == null || _plan != null ? 0 : _homeTilt),
               ),
               // Compass below the search bar / guidance banner, not under it.
               // Our own compass (below), same on iPhone and in the web preview.
