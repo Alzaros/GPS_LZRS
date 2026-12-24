@@ -1,9 +1,15 @@
 import AVFoundation
 import Flutter
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private static let tripNotification = "trip-interrupted"
+  /// Main thread only. False once the trip is over, so that a permission
+  /// answered late does not schedule anything.
+  private var tripWatched = false
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -35,5 +41,54 @@ import UIKit
         }
       }
     }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "LzrsTripWatch") {
+      let channel = FlutterMethodChannel(
+        name: "gps_lzrs/trip_watch", binaryMessenger: registrar.messenger())
+      channel.setMethodCallHandler { [weak self] call, result in
+        switch call.method {
+        case "arm":
+          let args = call.arguments as? [String: Any]
+          self?.watchTrip(
+            title: args?["title"] as? String ?? "",
+            body: args?["body"] as? String ?? "",
+            seconds: args?["seconds"] as? Double ?? 120)
+          result(nil)
+        case "disarm":
+          self?.stopWatchingTrip()
+          result(nil)
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+    }
+  }
+
+  /// Schedules the "trip interrupted" notification, replacing the previous
+  /// one. The app calls this again and again during a trip, so iOS only shows
+  /// it when the app no longer runs. iOS asks for the permission once.
+  private func watchTrip(title: String, body: String, seconds: Double) {
+    tripWatched = true
+    let center = UNUserNotificationCenter.current()
+    center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+      DispatchQueue.main.async {
+        guard granted, self?.tripWatched == true else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        center.add(
+          UNNotificationRequest(
+            identifier: AppDelegate.tripNotification,
+            content: content,
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false)))
+      }
+    }
+  }
+
+  private func stopWatchingTrip() {
+    tripWatched = false
+    let center = UNUserNotificationCenter.current()
+    center.removePendingNotificationRequests(withIdentifiers: [AppDelegate.tripNotification])
+    center.removeDeliveredNotifications(withIdentifiers: [AppDelegate.tripNotification])
   }
 }

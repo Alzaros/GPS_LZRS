@@ -29,6 +29,8 @@ import 'services/offline_auto.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
+import 'services/trip_store.dart';
+import 'services/trip_watch.dart';
 import 'tomtom_key_dialog.dart';
 
 class MapScreen extends StatefulWidget {
@@ -191,6 +193,15 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   DateTime? _navStart;
   int _plannedSeconds = 0;
 
+  // The trip is kept on the phone while it lasts. Found again at startup,
+  // it was cut short: [_interrupted] is offered until the driver answers.
+  final _tripStore = TripStore();
+  final _tripWatch = TripWatch();
+  Timer? _keepTripTimer;
+  SavedTrip? _interrupted;
+  bool _resuming = false;
+  String? _resumeError;
+
   @override
   void initState() {
     super.initState();
@@ -212,6 +223,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _positionSub?.cancel();
     _rerouteTimer?.cancel();
+    _keepTripTimer?.cancel();
     _nightTimer?.cancel();
     _demoTimer?.cancel();
     _debounce?.cancel();
@@ -234,8 +246,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final recent = await _recentStore.load();
+    final interrupted = await _tripStore.interrupted(DateTime.now());
     if (!mounted) return;
     setState(() {
+      if (_destination == null) _interrupted = interrupted;
       _mode = mode;
       _detourMinutes = detour;
       _trafficLayer = traffic;
@@ -249,6 +263,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _searchFocus.addListener(() {
       if (mounted) setState(() {});
     });
+    if (!_navigating) _tripWatch.stop(); // the card says it from now on
+    _checkInterrupted();
     if (Demo.enabled) return; // no downloads in the web preview
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
@@ -392,6 +408,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         CameraUpdate.newLatLngZoom(LatLng(p.latitude, p.longitude), 13),
       );
     }
+    if (first) _checkInterrupted();
     if (_navigating) {
       _updateGuidance();
       if (_navigating) _updateDriveCamera();
@@ -763,6 +780,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Future<void> _selectDestination(Place place) async {
     if (_navigating) return _previewNext(place);
     FocusScope.of(context).unfocus();
+    if (_interrupted != null) _forgetInterrupted();
     setState(() {
       _tollSaverOn = false;
       _tollDismissed = false;
@@ -848,6 +866,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _searchCtrl.text = place.name;
       _beginTrip(plan);
     });
+    _keepTrip();
     await _applyPlan(plan);
     _computeTollPlan();
   }
@@ -1034,6 +1053,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
+    _keepTrip();
+    _keepTripTimer?.cancel();
+    _keepTripTimer = Timer.periodic(TripWatch.every, (_) => _keepTrip());
     _updateGuidance();
   }
 
@@ -1060,6 +1082,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   void _stopNavigation() {
     _rerouteTimer?.cancel();
+    _keepTripTimer?.cancel();
+    _tripStore.clear();
+    _tripWatch.stop();
     WakelockPlus.disable().catchError((_) {});
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
     if (_tripSearch) _closeTripSearch();
@@ -1079,6 +1104,152 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _alertTimer?.cancel();
     _listenPosition(); // no GPS in the background without a trip
     _drawRoute();
+  }
+
+  // ------------------------------------------------- Trip cut short
+
+  /// Writes down the trip under way, and that the app is still alive.
+  void _keepTrip() {
+    final to = _destination, start = _navStart;
+    if (!_navigating || to == null || start == null) return;
+    _tripStore.save(SavedTrip(
+      destination: to,
+      mode: _mode,
+      avoids: _avoids,
+      startedAt: start,
+      lastSeen: DateTime.now(),
+      plannedSeconds: _plannedSeconds,
+      latestArrival: _latestArrival,
+      tollPlan: _tollSaverOn ? _tollPlan : null,
+      tollAlerted: _tollAlerted,
+    ));
+    _tripWatch.keepAlive(to.name);
+  }
+
+  void _forgetInterrupted() {
+    _tripStore.clear();
+    setState(() {
+      _interrupted = null;
+      _resuming = false;
+      _resumeError = null;
+    });
+  }
+
+  /// Called once the position and the saved trip may both be known: drops a
+  /// trip that had in fact arrived, or goes on with a "Reprendre" tapped
+  /// before the first GPS fix.
+  void _checkInterrupted() {
+    final trip = _interrupted;
+    if (trip == null || _position == null) return;
+    if (!trip.worthResuming(DateTime.now(), _position)) {
+      _forgetInterrupted();
+    } else if (_resuming) {
+      _resumeTrip();
+    }
+  }
+
+  /// Leaves again for the same destination, from here, with the same mode
+  /// and options. Departure time and forecast stay those of the whole trip.
+  Future<void> _resumeTrip() async {
+    final trip = _interrupted;
+    if (trip == null) return;
+    setState(() {
+      _resuming = true;
+      _resumeError = null;
+    });
+    final from = _position;
+    if (from == null) return; // _checkInterrupted goes on at the first fix
+    final latest = trip.latestArrival;
+    final RoutePlan plan;
+    try {
+      plan = await _routing.plan(
+        from,
+        trip.destination.position,
+        mode: trip.mode,
+        maxDetourMinutes: _detourMinutes,
+        avoid: trip.avoids[trip.mode] ?? const RouteAvoid(),
+        heading: _heading,
+        arriveWithinSeconds: trip.mode == RouteMode.chill && latest != null
+            ? math.max(0, latest.difference(DateTime.now()).inSeconds)
+            : null,
+        tollAware: _tollAware,
+      );
+    } catch (e) {
+      if (mounted && _resuming && identical(_interrupted, trip)) {
+        setState(() {
+          _resuming = false;
+          _resumeError = e.toString();
+        });
+      }
+      return;
+    }
+    // Cancelled, or another destination picked meanwhile.
+    if (!mounted || !_resuming || !identical(_interrupted, trip)) return;
+    setState(() {
+      _interrupted = null;
+      _resuming = false;
+      _destination = trip.destination;
+      _searchCtrl.text = trip.destination.name;
+      _mode = trip.mode;
+      _avoids = trip.avoids;
+      _tollPlan = trip.tollPlan;
+      _tollSaverOn = trip.tollPlan != null;
+      _tollAlerted.addAll(trip.tollAlerted);
+      _plan = plan;
+    });
+    _startNavigation();
+    if (!_navigating) return; // already there
+    _navStart = trip.startedAt;
+    _plannedSeconds = trip.plannedSeconds;
+    _latestArrival = latest ?? _latestArrival;
+    _keepTrip();
+    _tellQuota();
+    await _applyPlan(plan);
+  }
+
+  Widget _buildResume(SavedTrip trip) {
+    final ago = DateTime.now().difference(trip.lastSeen).inSeconds;
+    return _sheet(
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            tr('Reprendre le trajet ?', 'Resume the trip?'),
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(trip.destination.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          Text(
+            _resumeError ??
+                (!_resuming
+                    ? (ago < 60
+                        ? tr("Interrompu à l'instant", 'Interrupted just now')
+                        : tr('Interrompu il y a ${formatDuration(ago)}', 'Interrupted ${formatDuration(ago)} ago'))
+                    : _position == null
+                        ? tr('En attente du GPS…', 'Waiting for GPS…')
+                        : tr('Calcul du trajet…', 'Calculating route…')),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(onPressed: _forgetInterrupted, child: Text(tr('Non merci', 'No thanks'))),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: _resuming ? null : _resumeTrip,
+                icon: _resuming
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.navigation),
+                label: Text(tr('Reprendre', 'Resume')),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   /// Arrival summary: real trip time against the forecast at departure.
@@ -1249,6 +1420,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     setState(() => _mode = mode);
     _latestArrival = null; // set again from the new mode's route
     _settings.setRouteMode(mode.name);
+    _keepTrip();
     _rerouteTimer?.cancel();
     final every = _mode == RouteMode.fast
         ? const Duration(minutes: 1)
@@ -2045,6 +2217,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       _buildNext(next)
                     else if (_navigating && _proposal != null)
                       _buildProposal(_proposal!),
+                    if (_interrupted case final trip? when !_navigating) _buildResume(trip),
                     _buildBottom(),
                   ],
                 ),
