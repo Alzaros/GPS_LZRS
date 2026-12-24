@@ -108,4 +108,8 @@ class SettingsStore {
   Future<void> setTrafficLayer(bool v) async => (await _p).setBool('traffic_layer', v);
   Future<bool> dangerLayer() async => (await _p).getBool('danger_layer') ?? true;
   Future<void> setDangerLayer(bool v) async => (await _p).setBool('danger_layer', v);
+
+  /// Whether toll prices are weighed against the time saved.
+  Future<bool> tollAware() async => (await _p).getBool('toll_aware') ?? true;
+  Future<void> setTollAware(bool v) async => (await _p).setBool('toll_aware', v);
 }
