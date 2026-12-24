@@ -53,7 +53,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 ## Setup
 
 1. Create a free TomTom key at developer.tomtom.com.
-2. Paste it in the app: Settings > TomTom key. It is asked once and stays on the phone. Never compile a key into a published build: anyone can read it from the `.ipa`.
+2. Paste it in the app: Settings > TomTom key. It is asked once and stays on the phone, in the iOS Keychain (not restored from a backup onto another phone). Never compile a key into a published build: anyone can read it from the `.ipa`.
 3. Routing graph (once, then to refresh the road data): Actions > "Routing tiles (Nouvelle-Aquitaine)" > Run workflow. It builds the Valhalla graph on a Linux runner (about 30 to 60 minutes) and publishes `valhalla_tiles.tar.gz` on the `routing-tiles` release. See `tool/build_routing_tiles.sh`.
 4. Builds are manual: Actions > "iOS build" > Run workflow. Analysis and tests run first on Linux (Flutter version pinned in the workflow), then it builds an unsigned `GPS_LZRS.ipa` on a macOS runner, adds the routing graph from the `routing-tiles` release (if any) to the app, and publishes it in **Releases**. Requires iOS 16.4 or later.
 
@@ -62,6 +62,13 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 1. Open the latest release on your iPhone and download `GPS_LZRS.ipa`.
 2. Share it to AltStore (or open AltStore > My Apps > + and pick the file).
 3. With a free Apple ID, AltStore refreshes the app every 7 days.
+
+## Security
+
+- The repository and the `.ipa` are public: no key goes in the code, in a GitHub secret or in a build. Release builds ignore `TOMTOM_KEY`.
+- Error texts shown on screen go through `safeError` (`lib/services/safe_error.dart`): the raw network errors hold the key and the trip.
+- IGN and Photon get the position rounded to about 1 km. TomTom needs the exact one for routes and nearby places.
+- In the workflows, only the publish jobs may write to the repository, and they run no downloaded package.
 
 ## Development
 

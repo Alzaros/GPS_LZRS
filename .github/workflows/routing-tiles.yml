@@ -11,13 +11,15 @@ concurrency:
   group: routing-tiles
   cancel-in-progress: false
 
+# Read only by default: see the publish job.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Must match the Valhalla version inside valhalla-mobile
   # (packages/valhalla_router/ios/valhalla_router/Package.swift).
   PYVALHALLA_VERSION: "3.6.3"
+  PYOSMIUM_VERSION: "4.4.0"
   # Nouvelle-Aquitaine = the former Aquitaine, Limousin and Poitou-Charentes regions.
   REGIONS: "aquitaine limousin poitou-charentes"
 
@@ -41,7 +43,7 @@ jobs:
 
       - name: Install Valhalla and osmium
         run: |
-          pip install "pyvalhalla==${PYVALHALLA_VERSION}" osmium
+          pip install "pyvalhalla==${PYVALHALLA_VERSION}" "osmium==${PYOSMIUM_VERSION}"
           sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
 
       - name: Download OpenStreetMap extracts
@@ -74,9 +76,30 @@ jobs:
           gzip -6 -c out/valhalla_tiles.tar > valhalla_tiles.tar.gz
           ls -lh out/valhalla_tiles.tar valhalla_tiles.tar.gz
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-tiles
+          path: valhalla_tiles.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  # The only job allowed to write to the repository. It runs none of the
+  # downloaded packages, which could otherwise use that right.
+  publish:
+    needs: tiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the tiles
+        run: gh run download "$GITHUB_RUN_ID" -n routing-tiles
+
       - name: Publish on the routing-tiles release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           notes="Valhalla ${PYVALHALLA_VERSION} routing tiles for Nouvelle-Aquitaine (${REGIONS}), built $(date -u +%F) from Geofabrik extracts. Data © OpenStreetMap contributors, ODbL."
           if ! gh release view routing-tiles >/dev/null 2>&1; then

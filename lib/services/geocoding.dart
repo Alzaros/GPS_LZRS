@@ -6,6 +6,7 @@ import '../config.dart';
 import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
+import 'safe_error.dart';
 
 class Place {
   final String name;
@@ -42,6 +43,10 @@ class GeocodingService {
   static const _headers = {'User-Agent': 'GPS-LZRS/1.0 (personal navigation app)'};
   static const _timeout = Duration(seconds: 8);
 
+  /// About 1 km: enough to rank nearby results first without telling the
+  /// search services exactly where the car is.
+  static String _coarse(double degrees) => degrees.toStringAsFixed(2);
+
   Future<List<Place>> search(String query, {LatLon? near}) async {
     final q = query.trim();
     if (q.length < 3) return const [];
@@ -51,7 +56,7 @@ class GeocodingService {
       try {
         return await f();
       } catch (e) {
-        failures.add('$name: $e');
+        failures.add('$name: ${safeError(e)}');
         return const <Place>[];
       }
     }
@@ -101,8 +106,8 @@ class GeocodingService {
       'q': query,
       'index': 'address,poi',
       'limit': '8',
-      if (near != null) 'lat': near.lat.toStringAsFixed(5),
-      if (near != null) 'lon': near.lon.toStringAsFixed(5),
+      if (near != null) 'lat': _coarse(near.lat),
+      if (near != null) 'lon': _coarse(near.lon),
     });
     final res = await _client.get(uri, headers: _headers).timeout(_timeout);
     if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
@@ -114,8 +119,8 @@ class GeocodingService {
       'q': query,
       if (L10n.lang == 'fr' || L10n.lang == 'en') 'lang': L10n.lang,
       'limit': '6',
-      if (near != null) 'lat': near.lat.toString(),
-      if (near != null) 'lon': near.lon.toString(),
+      if (near != null) 'lat': _coarse(near.lat),
+      if (near != null) 'lon': _coarse(near.lon),
     });
     final res = await _client.get(uri, headers: _headers).timeout(_timeout);
     if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
