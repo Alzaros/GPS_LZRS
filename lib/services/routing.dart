@@ -468,7 +468,10 @@ class RoutingService {
     }
     final limit = _cost(fastRaw) + 600; // traffic may still change the order
     final cheaper = found
-        .where((r) => extraToll(fastRaw, r) < 0 && _cost(r) <= limit)
+        .where((r) =>
+            extraToll(fastRaw, r) < 0 &&
+            _cost(r) <= limit &&
+            r.travelTimeSeconds - fastRaw.travelTimeSeconds <= maxTollLoss(fastRaw.travelTimeSeconds))
         .toList()
       ..sort((a, b) => _cost(a).compareTo(_cost(b)));
     return distinctRoutes(cheaper).take(2).toList();
@@ -900,7 +903,8 @@ class RoutingService {
   Future<RouteResult> _pickFastest(List<RouteResult> all) async {
     // A legal-speed time (no traffic) would beat any jammed live time unfairly.
     final live = all.where((r) => r.liveTraffic).toList();
-    final routes = live.isEmpty ? all : live;
+    final comparable = live.isEmpty ? all : live;
+    final routes = _tollAware ? withinTollLoss(comparable) : [...comparable];
     routes.sort((a, b) => _cost(a).compareTo(_cost(b)));
     final signals = _signals;
     if (signals == null || routes.length < 2) return routes.first;

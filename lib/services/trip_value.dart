@@ -16,6 +16,13 @@ const secondsPerEuro = 120;
 const minGainShare = 0.05;
 const minGainSeconds = 120;
 
+/// Longest time lost to pay less toll, as a share of the trip: without it,
+/// Bordeaux-Pau (1 h 57) would lose 49 min to save 31 EUR.
+const maxTollLossShare = 0.15;
+
+/// The same in seconds, for a trip of [tripSeconds].
+int maxTollLoss(int tripSeconds) => (tripSeconds * maxTollLossShare).round();
+
 /// Toll differences below this are noise (rounding, per-km estimates).
 const _sameTollEuros = 0.5;
 
@@ -35,6 +42,14 @@ int jamAwareSeconds(RouteResult r) => r.travelTimeSeconds + r.trafficDelaySecond
 /// [jamAwareSeconds] plus the toll, when the driver wants it counted.
 int driveCost(RouteResult r, {required bool tollAware}) =>
     jamAwareSeconds(r) + (tollAware ? ((r.toll?.euros ?? 0) * secondsPerEuro).round() : 0);
+
+/// [routes] without those that lose more than [maxTollLoss] on the
+/// best one regardless of tolls.
+List<RouteResult> withinTollLoss(List<RouteResult> routes) {
+  if (routes.isEmpty) return routes;
+  final best = routes.reduce((a, b) => jamAwareSeconds(b) < jamAwareSeconds(a) ? b : a);
+  return routes.where((r) => r.travelTimeSeconds - best.travelTimeSeconds <= maxTollLoss(best.travelTimeSeconds)).toList();
+}
 
 /// Smallest gain worth an offer on a trip of [tripSeconds].
 int gainThreshold(int tripSeconds) => math.max(minGainSeconds, (tripSeconds * minGainShare).round());
@@ -86,6 +101,10 @@ bool worthOffering(RouteResult current, RouteResult other, {int tripSeconds = 0,
   }
   final threshold = gainThreshold(tripSeconds);
   final toll = tollAware ? (extraToll(current, other) * secondsPerEuro).round() : 0;
+  if (toll < 0 && other.travelTimeSeconds - current.travelTimeSeconds >
+          maxTollLoss(math.max(tripSeconds, current.travelTimeSeconds))) {
+    return false;
+  }
   return toll > 0 ? gain >= math.max(threshold, toll) : gain - toll >= threshold;
 }
 

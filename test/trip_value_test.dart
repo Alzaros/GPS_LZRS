@@ -99,6 +99,13 @@ void main() {
       expect(offer(trip(60, lat: 46, toll: 4), trip(67)), isFalse);
     });
 
+    test('never more than 15 % of the trip lost to save a toll', () {
+      expect(offer(trip(60, lat: 46, toll: 30), trip(69)), isTrue);
+      expect(offer(trip(60, lat: 46, toll: 30), trip(70)), isFalse);
+      final quick = trip(117, toll: 31), free = trip(166), cheaper = trip(130, toll: 20);
+      expect(withinTollLoss([free, quick, cheaper]), [quick, cheaper]);
+    });
+
     test('with the setting off, only time counts', () {
       expect(offer(trip(60, lat: 46), trip(56, toll: 40), aware: false), isTrue);
       expect(offer(trip(60, lat: 46, toll: 4), trip(62), aware: false), isFalse);
@@ -188,6 +195,15 @@ void main() {
     test('keeps the motorway when it saves enough, or when tolls are ignored', () async {
       expect((await plan(60, true)).chosen.toll!.euros, greaterThan(11)); // 55 min
       expect((await plan(100, false)).chosen.toll!.euros, greaterThan(11));
+    });
+
+    test('a free road 24 % longer is not taken, even for a dear toll', () async {
+      const far = LatLon(46, 3.2); // ~247 km, 30 EUR: worth 60 min
+      final p = await RoutingService(MockClient((_) async => http.Response('', 503)), null,
+              OfflineRouter(TollEngine(freeKmh: 105)), null, TollSaverService(const []))
+          .plan(from, far, mode: RouteMode.fast, maxDetourMinutes: 0, alternatives: true, tollAware: true);
+      expect(p.extraSeconds, lessThanOrEqualTo(maxTollLoss(p.fastest.travelTimeSeconds)));
+      expect(p.chosen.toll!.euros, greaterThan(1));
     });
 
     test('a quicker Normal does not replace a cheaper Rapide', () {
