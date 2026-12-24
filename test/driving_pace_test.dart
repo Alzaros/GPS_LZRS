@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gps_lzrs/geo.dart';
 import 'package:gps_lzrs/navigation.dart';
 import 'package:gps_lzrs/services/driving_pace.dart';
+import 'package:gps_lzrs/services/mixed_route.dart';
 import 'package:gps_lzrs/services/routing.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -27,9 +28,9 @@ RouteResult trip({int jam = 0}) {
     motorwayMeters: 15000,
     hasToll: false,
     maneuvers: [
-      const Maneuver(5000, 'TURN_LEFT', 'a', 600),
-      Maneuver(15000, 'TURN_RIGHT', 'b', 1100.0 + jam),
-      Maneuver(30000, 'ARRIVE', 'c', 1550.0 + jam),
+      const Maneuver(5000, 'TURN_LEFT', 'a', seconds: 600),
+      Maneuver(15000, 'TURN_RIGHT', 'b', seconds: 1100.0 + jam),
+      Maneuver(30000, 'ARRIVE', 'c', seconds: 1550.0 + jam),
     ],
     traffic: [if (jam > 0) TrafficSection(8000, jam, 'JAM', 9000)],
     speedLimits: const [SpeedLimitSection(0, 5000, 50), SpeedLimitSection(5000, 15000, 80)],
@@ -96,6 +97,15 @@ void main() {
           lengthMeters: 30000, motorwayMeters: 0, hasToll: false, maneuvers: const [], traffic: const [],
           speedLimits: const [SpeedLimitSection(0, 15000, 50), SpeedLimitSection(15000, 30000, 100)]);
       expect(r.secondsLeft(15000), closeTo(333, 2));
+    });
+
+    test('a part cut out of a route, then joined back, keeps its times', () {
+      final r = trip();
+      final a = sliceRoute(r, 0, 10000)!, b = sliceRoute(r, 10000, r.cumulated.last)!;
+      expect(a.travelTimeSeconds, closeTo(850, 1));
+      final joined = joinRoutes(a, b);
+      expect(joined.travelTimeSeconds, closeTo(1550, 2));
+      expect(joined.secondsLeft(15000), closeTo(450, 2));
     });
 
     test('what is left of a route keeps its own time', () {
@@ -246,6 +256,36 @@ void main() {
       expect(plan.chosen.profile.between(0, 5000), closeTo(600, 1));
       // Same pace again: the measure stays 1.2 and does not add up.
       expect(ratio(drive(plan.chosen, pace: (a) => a < 5000 ? 1.2 : 1), RoadKind.town), closeTo(1.2, 0.03));
+    }, skip: needsKey);
+
+    test('corrected once only when TomTom leaves the speed limits out', () async {
+      DrivingPace.current = DrivingPace(stats: {RoadKind.motorway: const PaceStat(1.2, 36000)});
+      final t = trip();
+      final client = MockClient((_) async => http.Response(
+          jsonEncode({
+            'routes': [
+              {
+                'summary': {'travelTimeInSeconds': 1550, 'trafficDelayInSeconds': 0, 'lengthInMeters': 30000},
+                'legs': [
+                  {'points': [for (final p in t.points) {'latitude': p.lat, 'longitude': p.lon}]},
+                ],
+                'sections': [
+                  {'sectionType': 'MOTORWAY', 'startPointIndex': 300, 'endPointIndex': 600},
+                ],
+                'guidance': {
+                  'instructions': [
+                    {'routeOffsetInMeters': 15000, 'travelTimeInSeconds': 1100, 'maneuver': 'TURN_LEFT', 'message': 'b'},
+                    {'routeOffsetInMeters': 30000, 'travelTimeInSeconds': 1550, 'maneuver': 'ARRIVE', 'message': 'c'},
+                  ],
+                },
+              },
+            ],
+          }),
+          200));
+      final live = (await RoutingService(client).refresh(t, 0))!;
+      expect(live.speedLimitAt(100), 50); // ours were kept
+      expect(live.forecastSeconds, 1550);
+      expect(live.travelTimeSeconds, closeTo(1640, 1));
     }, skip: needsKey);
   });
 }

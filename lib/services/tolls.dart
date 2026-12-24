@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart' show rootBundle;
 
@@ -46,6 +47,30 @@ class TollNetwork {
   }
 }
 
+/// Toll price of a route for a car (class 1).
+class TollCost {
+  final double euros;
+
+  /// True when a part of it is an estimate per km: operator without open
+  /// prices or stations without a known position (outside Nouvelle-Aquitaine).
+  final bool estimated;
+  const TollCost(this.euros, {this.estimated = false});
+}
+
+/// [ranges] in order, those less than [gap] meters apart joined.
+List<(double, double)> mergeRanges(List<(double, double)> ranges, {double gap = 2000}) {
+  final sorted = [...ranges]..sort((a, b) => a.$1.compareTo(b.$1));
+  final out = <(double, double)>[];
+  for (final r in sorted) {
+    if (out.isNotEmpty && r.$1 - out.last.$2 <= gap) {
+      out[out.length - 1] = (out.last.$1, math.max(out.last.$2, r.$2));
+    } else {
+      out.add(r);
+    }
+  }
+  return out;
+}
+
 /// One suggested split: leave the motorway at [exitAt], pay, take a new
 /// ticket and get back on at the same interchange.
 class TollPlan {
@@ -72,6 +97,9 @@ class TollSaverService {
   static const secondsPerStop = 240;
   static const _maxDistanceToRoute = 250.0; // m
 
+  /// [networks]: for tests, instead of the bundled files.
+  TollSaverService([this._networks]);
+
   List<TollNetwork>? _networks;
 
   Future<List<TollNetwork>> _load() async {
@@ -88,6 +116,82 @@ class TollSaverService {
       }
     }
     return _networks = out;
+  }
+
+  /// Where no official price is known: about the average of the official
+  /// ones (ASF 0.12 to 0.13, APRR 0.09 to 0.13 EUR/km).
+  static const estimatedEurosPerKm = 0.12;
+
+  /// Below this, a toll stretch beyond the last station is not charged: toll
+  /// tags on the map rarely stop exactly at the station.
+  static const _ignoredMeters = 3000.0;
+
+  /// Sets [RouteResult.toll] if it is not known yet.
+  Future<void> price(RouteResult route) async {
+    if (route.toll != null) return;
+    route.toll = route.hasToll ? costOf(await _load(), route) : const TollCost(0);
+  }
+
+  /// Official price between the stations [route] goes through, and an
+  /// estimate per km for the toll roads no price is known for.
+  static TollCost costOf(List<TollNetwork> networks, RouteResult route) {
+    // Without toll sections, the motorways are the likely toll roads.
+    final ranges = mergeRanges(route.tollRanges.isEmpty ? route.motorwayRanges : route.tollRanges);
+    var euros = 0.0;
+    var estimated = ranges.isEmpty;
+    for (final (start, end) in ranges) {
+      final passed = [for (final n in networks) (n, _stationsOn(n, route, start, end))]
+          .where((e) => e.$2.length > 1)
+          .toList();
+      final (known, unknownMeters) = _fare(passed, start, end, whole: true);
+      euros += known + unknownMeters / 1000 * estimatedEurosPerKm;
+      if (unknownMeters > 0) estimated = true;
+    }
+    return TollCost(_round(euros), estimated: estimated);
+  }
+
+  /// Official price from [start] to [end], and the meters it does not cover.
+  /// The longest priced stretch first, then what is left on both sides.
+  static (double, double) _fare(
+      List<(TollNetwork, List<(TollStation, double)>)> passed, double start, double end, {bool whole = false}) {
+    if (!whole && end - start < _ignoredMeters) return (0, 0);
+    (double, double, double)? best; // from, to, price
+    for (final (net, all) in passed) {
+      final on = all.where((s) => s.$2 >= start - _stationMargin && s.$2 <= end + _stationMargin).toList();
+      for (var a = 0; a < on.length - 1; a++) {
+        for (var b = on.length - 1; b > a; b--) {
+          if (best != null && on[b].$2 - on[a].$2 <= best.$2 - best.$1) break;
+          final p = net.price(on[a].$1.index, on[b].$1.index);
+          if (p != null) best = (on[a].$2, on[b].$2, p);
+        }
+      }
+    }
+    if (best == null) return (0, end - start);
+    final before = _fare(passed, start, best.$1), after = _fare(passed, best.$2, end);
+    return (best.$3 + before.$1 + after.$1, before.$2 + after.$2);
+  }
+
+  /// How far outside the toll stretch its own stations may be: the junction
+  /// is at the start of the exit lane, the toll booth after it.
+  static const _stationMargin = 1500.0;
+
+  /// Stations of [net] on the toll stretch from [start] to [end], in order.
+  static List<(TollStation, double)> _stationsOn(TollNetwork net, RouteResult route, double start, double end) {
+    final from = start - _stationMargin, to = end + _stationMargin;
+    final line = sliceLine(route.points, route.cumulated, from, to);
+    if (line.length < 2) return const [];
+    const pad = 0.01; // about 1 km
+    final south = line.map((p) => p.lat).reduce(math.min) - pad, north = line.map((p) => p.lat).reduce(math.max) + pad;
+    final west = line.map((p) => p.lon).reduce(math.min) - pad, east = line.map((p) => p.lon).reduce(math.max) + pad;
+    final out = <(TollStation, double)>[];
+    for (final s in net.stations) {
+      if (s == null) continue;
+      final at = s.position;
+      if (at.lat < south || at.lat > north || at.lon < west || at.lon > east) continue;
+      final p = projectOnPolyline(at, route.points, cumulated: route.cumulated, from: from, to: to);
+      if (p.distanceToLine <= _maxDistanceToRoute) out.add((s, p.alongMeters));
+    }
+    return out..sort((a, b) => a.$2.compareTo(b.$2));
   }
 
   /// Best split for [route], or null when none saves at least [minSaving].
