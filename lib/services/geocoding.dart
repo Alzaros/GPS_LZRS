@@ -120,7 +120,7 @@ class GeocodingService {
     if (Demo.enabled) return null;
     try {
       final uri = Uri.https('data.geopf.fr', '/geocodage/reverse', {
-        'index': 'address',
+        'index': 'parcel', // addresses find nothing far from houses
         'limit': '1',
         'lat': _coarse(p.lat),
         'lon': _coarse(p.lon),
@@ -188,7 +188,7 @@ List<Place> mergePlaces(List<List<Place>> lists, {int limit = 10}) {
   return out;
 }
 
-/// Town of the first address of an IGN answer.
+/// Town of the first result of an IGN answer.
 String? parseIgnTown(Map<String, dynamic> json) {
   for (final f in json['features'] as List? ?? const []) {
     final city = ((f as Map)['properties'] as Map?)?['city'];
