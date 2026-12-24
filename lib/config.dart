@@ -40,9 +40,10 @@ class Config {
   /// Map centre before the first GPS fix (Niort).
   static const defaultPosition = LatLon(46.32, -0.46);
 
-  /// Default max accepted detour for small-roads mode (minutes), compared
-  /// with the fastest route, motorway included.
-  static const defaultDetourMinutes = 30;
+  /// Default max accepted detour for small-roads mode, in percent of the time
+  /// of the fastest route, motorway included (Alban: a ratio, not minutes).
+  /// 40 % is what Niort-Bordeaux needs to leave the straight main roads.
+  static const defaultDetourPercent = 40;
 
   /// Distance (m) from the route beyond which we are considered off-route.
   static const offRouteMeters = 80.0;

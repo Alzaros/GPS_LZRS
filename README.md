@@ -14,7 +14,7 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Route modes**, picked on the route card before each trip (last choice remembered):
   - **Rapide**: best travel time with live traffic for its toll price, any road; TomTom alternatives compared.
   - **Normal**: balanced route with live traffic, at most 15 % longer than Rapide (`routeType=eco` when TomTom chooses the roads).
-  - **Chill**: small roads, at most N minutes more than the real fastest route, motorway included (slider in settings, 0 to 60 min, default 30). "Mix autoroute" (on by default) allows a motorway part; off means small roads only, however long.
+  - **Chill**: small roads, at most N % longer than the real fastest route, motorway included (slider in settings, 0 to 100 %, default 40). "Mix autoroute" (on by default) allows a motorway part; off means small roads only, however long.
   - Travel times always use legal speeds. Unpaved roads are always avoided.
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Leaving the route recalculates at once, in the direction the car is driving.
 - **Sound alerts**: jams, road works, closures reported on the route. The beep mixes with music (ducks it briefly) and keeps working with the screen locked or another app in front (background location + audio).

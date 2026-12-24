@@ -250,7 +250,7 @@ void main() {
           }),
           200));
       final plan = await RoutingService(client)
-          .plan(t.points.first, t.points.last, mode: RouteMode.normal, maxDetourMinutes: 0);
+          .plan(t.points.first, t.points.last, mode: RouteMode.normal, maxDetourPercent: 0);
       expect(plan.chosen.travelTimeSeconds, closeTo(1670, 1));
       expect(plan.chosen.forecastSeconds, 1550);
       expect(plan.chosen.profile.between(0, 5000), closeTo(600, 1));

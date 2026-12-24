@@ -204,7 +204,7 @@ void main() {
       });
       final client = MockClient((_) async => http.Response('TomTom unavailable', 503));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourPercent: 20);
       expect(plan.fastest.travelTimeSeconds, 3000);
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
@@ -223,7 +223,7 @@ void main() {
       });
       final client = MockClient((_) async => http.Response('TomTom unavailable', 503));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourMinutes: 20);
+      final plan = await service.plan(from, to, mode: RouteMode.chill, maxDetourPercent: 50);
       expect(plan.chosen.lengthMeters, 45000);
       expect(plan.alternatives.any((r) => r.lengthMeters > 50000), isFalse);
     });
@@ -252,7 +252,7 @@ void main() {
             200);
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 500);
       expect(tomtomCalls, 1);
@@ -262,7 +262,7 @@ void main() {
       final engine = OddEngine();
       final client = MockClient((_) async => http.Response(tomtomRoute(500, 46.0), 200));
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 500);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -274,7 +274,7 @@ void main() {
         return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200); // live: 35 min
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.fast, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 2100);
       expect(plan.chosen.liveTraffic, isTrue);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -286,7 +286,7 @@ void main() {
         return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200);
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.ownEngine, isFalse);
       expect(plan.chosen.travelTimeSeconds, 2100);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -300,7 +300,7 @@ void main() {
         return http.Response(tomtomRoute(900, 46.0, delay: 120), 200);
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 900);
       expect(plan.chosen.liveTraffic, isTrue);
       expect(plan.chosen.ownEngine, isTrue);
@@ -312,7 +312,7 @@ void main() {
       final service = RoutingService(
           MockClient((_) async => http.Response('{"routes": []}', 200)), null, OfflineRouter(engine));
       await expectLater(
-          service.plan(from, to, mode: RouteMode.normal, maxDetourMinutes: 0), throwsA(isA<RoutingException>()));
+          service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 0), throwsA(isA<RoutingException>()));
       expect(engine.requests, isEmpty);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
   });
@@ -359,7 +359,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 1500);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.normal, maxDetourMinutes: 10);
+          mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 1500);
       expect(jamAwareSeconds(plan.chosen), lessThan(1800));
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -372,7 +372,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 1000);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.chill, maxDetourMinutes: 10);
+          mode: RouteMode.chill, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 1000);
       final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));
       expect(((avoided['costing_options'] as Map)['auto'] as Map)['use_highways'], 0.0);
@@ -386,7 +386,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 720);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.fast, maxDetourMinutes: 10);
+          mode: RouteMode.fast, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 720);
       expect(plan.chosen.ownEngine, isTrue);
       final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));

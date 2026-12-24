@@ -309,7 +309,7 @@ class RoutingService {
     LatLon from,
     LatLon to, {
     required RouteMode mode,
-    required int maxDetourMinutes,
+    required int maxDetourPercent,
     required RouteAvoid Function(RouteMode) avoidFor,
     bool tollAware = false,
   }) async {
@@ -321,7 +321,7 @@ class RoutingService {
               .._scenicTime = Duration(milliseconds: mode == RouteMode.chill ? 4000 : 2000))
             .plan(from, to,
                 mode: m,
-                maxDetourMinutes: maxDetourMinutes,
+                maxDetourPercent: maxDetourPercent,
                 alternatives: true,
                 avoid: avoidFor(m),
                 tollAware: tollAware)
@@ -352,7 +352,7 @@ class RoutingService {
   /// the engine fails, TomTom routing is used as before.
   ///
   /// In [RouteMode.chill], small-road routes and mixes of small roads and
-  /// motorway are computed, within [maxDetourMinutes] of the real fastest
+  /// motorway are computed, within [maxDetourPercent] % of the real fastest
   /// route, motorway included. Travel times always use legal speeds, traffic
   /// included.
   ///
@@ -365,7 +365,7 @@ class RoutingService {
     LatLon from,
     LatLon to, {
     required RouteMode mode,
-    required int maxDetourMinutes,
+    required int maxDetourPercent,
     bool alternatives = false,
     RouteAvoid avoid = const RouteAvoid(),
     double? heading,
@@ -382,7 +382,7 @@ class RoutingService {
     RoutePlan? noTraffic;
     if (offline != null && await offline.isAvailable()) {
       try {
-        final own = await _planOwnEngine(offline, from, to, mode, maxDetourMinutes, alternatives, avoid);
+        final own = await _planOwnEngine(offline, from, to, mode, maxDetourPercent, alternatives, avoid);
         // Alban wants live-traffic times only: an engine route TomTom could
         // not put traffic on is kept for offline use, TomTom is tried first.
         // The other choices offered must have live traffic too.
@@ -398,16 +398,16 @@ class RoutingService {
         debugPrint('Own engine failed, TomTom fallback: $e\n$st');
       }
     }
-    if (noTraffic == null) return _planTomTom(from, to, mode, maxDetourMinutes, alternatives);
+    if (noTraffic == null) return _planTomTom(from, to, mode, maxDetourPercent, alternatives);
     try {
-      return await _planTomTom(from, to, mode, maxDetourMinutes, alternatives);
+      return await _planTomTom(from, to, mode, maxDetourPercent, alternatives);
     } catch (_) {
       return noTraffic; // TomTom unreachable: our route with legal-speed times
     }
   }
 
   Future<RoutePlan> _planTomTom(
-      LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes, bool alternatives) async {
+      LatLon from, LatLon to, RouteMode mode, int maxDetourPercent, bool alternatives) async {
     if (mode == RouteMode.normal) {
       final routes = await _routes(from, to,
           label: 'Normal', routeType: 'eco', alternatives: alternatives ? 2 : 0);
@@ -423,7 +423,7 @@ class RoutingService {
       final best = await _pickFastest(routes);
       return RoutePlan(best, _quickest(routes), _others(routes, best));
     }
-    if (maxDetourMinutes <= 0) {
+    if (maxDetourPercent <= 0) {
       final routes = await _routes(from, to,
           label: 'Chill', routeType: 'fastest', alternatives: alternatives ? 2 : 0);
       return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
@@ -431,7 +431,7 @@ class RoutingService {
     // The detour is measured against the real fastest route, motorway
     // included even when it is ticked off.
     final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest', allowMotorways: true);
-    final limit = _chillLimit(fastest, maxDetourMinutes);
+    final limit = _chillLimit(fastest, maxDetourPercent);
 
     // Chill choices only come from small-road variants: the fastest route
     // is the reference for the detour slider, not a choice (it is Rapide's).
@@ -454,12 +454,13 @@ class RoutingService {
   }
 
   /// Latest Chill time (jams counted double): the slider on top of the
-  /// fastest route, or what is left of it while driving.
-  int _chillLimit(RouteResult fastest, int maxDetourMinutes) {
-    final quickest = jamAwareSeconds(fastest);
-    final limit = quickest + maxDetourMinutes * 60;
+  /// fastest route. While driving, what is left of the allowance of the whole
+  /// trip: a share of the way left would cut pretty roads kept for the end.
+  int _chillLimit(RouteResult fastest, int maxDetourPercent) {
     final left = _arriveWithin;
-    return left == null ? limit : left.clamp(quickest, limit);
+    return left == null
+        ? chillLimitSeconds(fastest, maxDetourPercent)
+        : math.max(left, jamAwareSeconds(fastest));
   }
 
   /// [all] without [chosen], best live time first (jams counted double).
@@ -472,7 +473,7 @@ class RoutingService {
   /// Same modes as [plan], with roads chosen by the on-device engine.
   /// Throws [OfflineUnavailable] when the engine cannot route these points.
   Future<RoutePlan> _planOwnEngine(
-      OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourMinutes,
+      OfflineRouter engine, LatLon from, LatLon to, RouteMode mode, int maxDetourPercent,
       [bool alternatives = false, RouteAvoid avoid = const RouteAvoid()]) async {
     final shortest = await _tryEngine(engine, from, to, EngineProfile.shortestDistance.withAvoid(avoid));
     _maxLength = shortest == null ? null : shortest.lengthMeters * 2;
@@ -505,7 +506,7 @@ class RoutingService {
         return RoutePlan(best, _quickest(pool), _others(pool, best));
 
       case RouteMode.chill:
-        return _planChill(engine, from, to, maxDetourMinutes, alternatives, avoid);
+        return _planChill(engine, from, to, maxDetourPercent, alternatives, avoid);
     }
   }
 
@@ -608,11 +609,11 @@ class RoutingService {
   /// Chill: small roads within the detour slider, measured against the real
   /// fastest route. When a trip on small roads only is too long, a mix is
   /// chosen: small roads first then motorway, or the reverse.
-  Future<RoutePlan> _planChill(OfflineRouter engine, LatLon from, LatLon to, int maxDetourMinutes,
+  Future<RoutePlan> _planChill(OfflineRouter engine, LatLon from, LatLon to, int maxDetourPercent,
       bool alternatives, RouteAvoid avoid) async {
     final fastRaw =
         (await _fastestRaws(engine, from, to, avoid.copyWith(motorways: false))).first;
-    if (maxDetourMinutes <= 0 && !avoid.motorways) {
+    if (maxDetourPercent <= 0 && !avoid.motorways) {
       final fastest = await _bypassJams(engine, from, to, fastRaw, EngineProfile.fastest.withAvoid(avoid));
       if (!alternatives) return RoutePlan(fastest, fastest);
       final others = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
@@ -631,7 +632,7 @@ class RoutingService {
         for (final r in variants[i]) r: profiles[i].withAlternates(0),
     };
     final fastest = await _withTraffic(fastRaw);
-    final limit = _chillLimit(fastest, maxDetourMinutes);
+    final limit = _chillLimit(fastest, maxDetourPercent);
     // The limit at legal speeds, to sort routes before asking for traffic.
     final spare = limit - jamAwareSeconds(fastest);
     final legalLimit = fastRaw.travelTimeSeconds + spare;
@@ -1234,6 +1235,11 @@ const bigRoadSecondsPerKm = 20;
 int chillScore(RouteResult r) =>
     jamAwareSeconds(r) + ((r.majorRoadMeters ?? r.motorwayMeters) / 1000 * bigRoadSecondsPerKm).round() +
     ((r.scenery?.dullSeconds(r) ?? 0) * ScenicTaste.boredom).round();
+
+/// Longest Chill time (jams counted double) with a detour of [percent] % on
+/// top of the [fastest] route.
+int chillLimitSeconds(RouteResult fastest, int percent) =>
+    (jamAwareSeconds(fastest) * (1 + percent / 100)).round();
 
 /// What a mix of small roads and motorway is worth, in meters of pretty road:
 /// its time only has to fit the slider. Higher is better.
