@@ -23,6 +23,7 @@ import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
 import 'services/routing.dart';
+import 'services/safe_error.dart';
 import 'services/alert_sound.dart';
 import 'services/danger_lines.dart';
 import 'services/danger_zones.dart';
@@ -476,7 +477,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     try {
       await draw();
     } catch (e) {
-      debugPrint('Map overlay: $e');
+      debugPrint('Map overlay: ${redactKey('$e')}');
     }
   }
 
@@ -790,8 +791,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (mounted && _searchCtrl.text == q) {
         // Give the providers' errors: "no connection" hid the real cause.
         setState(() => _searchMessage = tr(
-              'Recherche impossible (pas de connexion ?)\n$e',
-              'Search failed (no connection?)\n$e',
+              'Recherche impossible (pas de connexion ?)\n${safeError(e)}',
+              'Search failed (no connection?)\n${safeError(e)}',
             ));
       }
     } finally {
@@ -864,7 +865,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       );
       if (mounted && identical(_nextDestination, place)) setState(() => _nextPlan = plan);
     } catch (e) {
-      if (mounted && identical(_nextDestination, place)) setState(() => _nextError = e.toString());
+      if (mounted && identical(_nextDestination, place)) setState(() => _nextError = safeError(e));
     }
   }
 
@@ -991,7 +992,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (!mounted || request != _routeRequest || _destination != to) return;
       await _applyPlan(plan, fit: fit);
     } catch (e) {
-      if (mounted && request == _routeRequest) setState(() => _error = e.toString());
+      if (mounted && request == _routeRequest) setState(() => _error = safeError(e));
     } finally {
       if (mounted && request == _routeRequest) setState(() => _loading = false);
     }
@@ -1224,7 +1225,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (mounted && _resuming && identical(_interrupted, trip)) {
         setState(() {
           _resuming = false;
-          _resumeError = e.toString();
+          _resumeError = safeError(e);
         });
       }
       return;
@@ -1994,7 +1995,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       }
       if (mounted) _showOfflineStatus(_offlineDone);
     } catch (e) {
-      if (mounted) _showOfflineStatus('${tr('Téléchargement impossible', 'Download failed')} : $e');
+      if (mounted) _showOfflineStatus('${tr('Téléchargement impossible', 'Download failed')} : ${safeError(e)}');
     }
   }
 

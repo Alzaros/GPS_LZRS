@@ -11,6 +11,7 @@ import '../i18n.dart';
 import 'driving_pace.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
+import 'safe_error.dart';
 import 'scenic.dart';
 import 'signals.dart';
 import 'tolls.dart';
@@ -453,7 +454,7 @@ class RoutingService {
         // Outside the installed region: TomTom below.
       } catch (e, st) {
         // Never leave the driver without a route because of our engine.
-        debugPrint('Own engine failed, TomTom fallback: $e\n$st');
+        debugPrint('Own engine failed, TomTom fallback: ${redactKey('$e')}\n$st');
       }
     }
     if (noTraffic == null) return _planTomTom(from, to, mode, maxDetourPercent, alternatives);
@@ -1071,7 +1072,7 @@ class RoutingService {
         ..primaryRanges = own.primaryRanges
         ..scenery = own.scenery;
     } catch (e) {
-      own.trafficIssue = '$e';
+      own.trafficIssue = safeError(e);
       return own;
     }
   }

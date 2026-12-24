@@ -8,8 +8,9 @@ concurrency:
   group: ios-${{ github.ref }}
   cancel-in-progress: true
 
+# Read only by default: see the publish job.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Pinned: a new stable release must not break a build (macOS minutes count
@@ -36,7 +37,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - run: flutter analyze
       - run: flutter test --dart-define=TOMTOM_KEY=test
 
@@ -70,7 +71,7 @@ jobs:
           cache: true
 
       - name: Install dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Fetch Valhalla engine
         run: tool/fetch_valhalla_engine.sh
@@ -118,12 +119,23 @@ jobs:
           name: GPS_LZRS-ipa
           path: GPS_LZRS.ipa
 
+  # The only job allowed to write to the repository. It runs none of the
+  # downloaded packages, which could otherwise use that right.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the .ipa
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n GPS_LZRS-ipa
+
       - name: Publish release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: Build ${{ github.run_number }}
-          body: "Unsigned build of ${{ github.sha }}. Install with AltStore."
-          prerelease: true
-          make_latest: true
-          files: GPS_LZRS.ipa
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER" GPS_LZRS.ipa -R "$GITHUB_REPOSITORY" \
+            --title "Build $GITHUB_RUN_NUMBER" --prerelease \
+            --notes "Unsigned build of $GITHUB_SHA. Install with AltStore."

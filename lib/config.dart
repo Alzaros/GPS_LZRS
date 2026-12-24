@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kReleaseMode;
+
 import 'geo.dart';
 import 'sun.dart';
 
@@ -7,10 +9,10 @@ import 'sun.dart';
 /// types their own in the settings, and it stays on the phone.
 class Config {
   /// Loaded from [SettingsStore] at startup. `--dart-define=TOMTOM_KEY=...`
-  /// is for tests and local runs only: a key compiled into an .ipa can be
-  /// read by anyone who downloads it.
+  /// is for tests and debug runs only. Release builds ignore it: a key
+  /// compiled into an .ipa can be read by anyone who downloads it.
   static String tomtomKey = buildKey;
-  static const buildKey = String.fromEnvironment('TOMTOM_KEY');
+  static const buildKey = kReleaseMode ? '' : String.fromEnvironment('TOMTOM_KEY');
 
   /// OpenFreeMap base styles (OpenStreetMap data, free, no key).
   static const styleDay = 'https://tiles.openfreemap.org/styles/liberty';
