@@ -824,12 +824,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (p.lon > maxLon) maxLon = p.lon;
     }
     // The whole trip is easier to compare on a flat map, north up.
-    final now = _map?.cameraPosition;
-    if (now != null && (now.tilt > 1 || now.bearing.abs() > 1)) {
-      await _map?.moveCamera(
-        CameraUpdate.newCameraPosition(CameraPosition(target: now.target, zoom: now.zoom)),
-      );
-    }
+    // Set first and at once: the bounds are framed for the current angle.
+    await _map?.moveCamera(CameraUpdate.tiltTo(0));
+    await _map?.moveCamera(CameraUpdate.bearingTo(0));
     await _map?.animateCamera(
       CameraUpdate.newLatLngBounds(
         LatLngBounds(
@@ -839,8 +836,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         left: 40,
         right: 40,
         // Phone on its side: 460 points of margins would not fit.
-        top: math.min(160, height * 0.2),
-        bottom: math.min(300, height * 0.4),
+        // The card covers up to 430 points at the bottom.
+        top: math.min(140, height * 0.17),
+        bottom: math.min(430, height * 0.51),
       ),
     );
   }
@@ -1282,6 +1280,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _searchCtrl.clear();
     });
     _drawRoute();
+    if (_position case final p?) {
+      _map?.animateCamera(CameraUpdate.newCameraPosition(
+        CameraPosition(target: LatLng(p.lat, p.lon), zoom: _homeZoom, tilt: _homeTilt),
+      ));
+    }
   }
 
   /// Picks another of the proposed routes (before departure).
