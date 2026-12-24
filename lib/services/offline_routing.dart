@@ -281,6 +281,40 @@ class OfflineRouter {
     }
   }
 
+  /// Name of the road that [driven] (GPS points) follows the longest, or null.
+  Future<String?> roadName(List<LatLon> driven) async {
+    try {
+      if (!await _engine.open()) return null;
+      return longestRoadName(await _engine.traceAttributes({
+        'shape': [for (final p in driven) p.toJson()],
+        'shape_match': 'map_snap',
+        'costing': 'auto',
+        'filters': {
+          'attributes': ['edge.names', 'edge.length'],
+          'action': 'include',
+        },
+      }));
+    } catch (_) {
+      return null; // outside the region, or no road there
+    }
+  }
+
+  /// A road number ("D 129") is preferred to the street name it goes with.
+  static String? longestRoadName(Map<String, dynamic> attributes) {
+    final km = <String, double>{};
+    for (final e in (attributes['edges'] as List? ?? const []).cast<Map<String, dynamic>>()) {
+      final names = [for (final n in e['names'] as List? ?? const []) n as String];
+      if (names.isEmpty) continue;
+      // The map has both "D129" and "D 129".
+      final name = names
+          .firstWhere(RegExp(r'^[ADMN] ?\d').hasMatch, orElse: () => names.first)
+          .replaceFirstMapped(RegExp(r'^([ADMN])(\d)'), (m) => '${m[1]} ${m[2]}');
+      km[name] = (km[name] ?? 0) + ((e['length'] as num?)?.toDouble() ?? 0);
+    }
+    if (km.isEmpty) return null;
+    return km.entries.reduce((a, b) => b.value > a.value ? b : a).key;
+  }
+
   static Map<String, dynamic> buildRouteRequest(LatLon from, LatLon to, EngineProfile p,
           {List<LatLon> avoid = const [], double? heading}) =>
       {

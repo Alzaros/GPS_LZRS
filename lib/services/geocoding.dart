@@ -114,6 +114,25 @@ class GeocodingService {
     return parseIgnSearch(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, near: near);
   }
 
+  /// Town around [p], or null when it cannot be told. IGN gets [p] within
+  /// about 1 km, like for a search: enough for a town.
+  Future<String?> townAt(LatLon p) async {
+    if (Demo.enabled) return null;
+    try {
+      final uri = Uri.https('data.geopf.fr', '/geocodage/reverse', {
+        'index': 'parcel', // addresses find nothing far from houses
+        'limit': '1',
+        'lat': _coarse(p.lat),
+        'lon': _coarse(p.lon),
+      });
+      final res = await _client.get(uri, headers: _headers).timeout(_timeout);
+      if (res.statusCode != 200) return null;
+      return parseIgnTown(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
+    } catch (_) {
+      return null; // no connection
+    }
+  }
+
   Future<List<Place>> searchPhoton(String query, {LatLon? near}) async {
     final uri = Uri.https('photon.komoot.io', '/api/', {
       'q': query,
@@ -167,6 +186,16 @@ List<Place> mergePlaces(List<List<Place>> lists, {int limit = 10}) {
     }
   }
   return out;
+}
+
+/// Town of the first result of an IGN answer.
+String? parseIgnTown(Map<String, dynamic> json) {
+  for (final f in json['features'] as List? ?? const []) {
+    final city = ((f as Map)['properties'] as Map?)?['city'];
+    final name = city is List ? city.firstOrNull : city;
+    if (name is String && name.isNotEmpty) return name;
+  }
+  return null;
 }
 
 /// IGN Géoplateforme answer (GeoJSON) to places. Address results carry
