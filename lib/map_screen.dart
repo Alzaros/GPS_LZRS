@@ -1962,7 +1962,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final wide = screen.size.width > screen.size.height;
     return Positioned(
       left: screen.padding.left + (wide ? 160 : 16),
-      bottom: screen.padding.bottom + (wide ? 130 : 212),
+      bottom: screen.padding.bottom + (wide ? 130 : 212) + _stopLine,
       child: RoadMarkButton(store: _roadMarks, stretch: () => _trail.stretch),
     );
   }
