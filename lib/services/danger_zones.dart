@@ -85,7 +85,10 @@ class DangerZoneService {
         .toList()
       ..sort((a, b) => (b['last_modified'] as String? ?? '').compareTo(a['last_modified'] as String? ?? ''));
     if (csvs.isEmpty) return const [];
-    final res = await _client.get(Uri.parse(csvs.first['url'] as String)).timeout(const Duration(seconds: 30));
+    // The address comes from the answer above: never follow it unencrypted.
+    final url = Uri.parse(csvs.first['url'] as String);
+    if (!url.isScheme('https')) return const [];
+    final res = await _client.get(url).timeout(const Duration(seconds: 30));
     if (res.statusCode != 200) return const [];
     return parseCameras(_decodeText(res.bodyBytes));
   }

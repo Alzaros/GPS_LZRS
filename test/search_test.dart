@@ -79,12 +79,12 @@ void main() {
       expect(req.headers['User-Agent'], contains('GPS-LZRS'));
       return http.Response(jsonEncode(ignAddress()), 200);
     });
-    final places = await GeocodingService(client).searchIgn('3 rue de la paix', near: const LatLon(44.84, -0.58));
+    final places = await GeocodingService(client).searchIgn('3 rue de la paix', near: const LatLon(44.84123, -0.58456));
     expect(seen!.host, 'data.geopf.fr');
     expect(seen!.path, '/geocodage/search');
     expect(seen!.queryParameters['q'], '3 rue de la paix');
     expect(seen!.queryParameters['index'], 'address,poi');
-    expect(seen!.queryParameters['lat'], '44.84000');
+    expect(seen!.queryParameters['lat'], '44.84');
     expect(places.first.name, '3 Rue de la Paix');
   });
 
