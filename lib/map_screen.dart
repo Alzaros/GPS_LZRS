@@ -123,9 +123,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   int _routeRequest = 0;
 
   /// Per-trip options (unticked for each new destination).
-  /// Per mode: in Chill the motorway tick is "Mix autoroute" (small roads,
-  /// with a motorway part only when the trip is too long otherwise). Tolls
-  /// and ferries ticks apply to every mode.
+  /// Tolls and ferries choices apply to both modes.
   Map<RouteMode, RouteAvoid> _avoids = _defaultAvoids();
   RouteAvoid get _avoid => _avoids[_mode] ?? const RouteAvoid();
 
@@ -3004,8 +3002,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// "Sans autoroute" / "Mix autoroute" only changes the current mode; tolls and ferries
-  /// change both. Every mode is then recomputed.
+  /// Tolls and ferries change both modes, which are then recomputed.
   void _setAvoid(RouteAvoid a) {
     setState(() {
       _avoids = {
@@ -3031,7 +3028,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     }
   }
 
-  /// Per-trip ticks: no tolls, no motorways, no ferries (e.g. the Royan bac).
+  /// Per-trip choices: tolls, and ferries (e.g. the Royan bac). In Chill one
+  /// two-sided button: no tolls (free motorways may still be used), or a mix
+  /// with any motorway. There is no "no motorway" choice: what Alban wants to
+  /// avoid is paying.
   Widget _buildAvoidOptions() {
     Widget chip(String label, bool on, RouteAvoid Function(bool) next) => FilterChip(
           label: Text(label),
@@ -3047,12 +3047,23 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       spacing: 8,
       runSpacing: 4,
       children: [
-        chip(tr('Sans péage', 'No tolls'), _avoid.tolls, (v) => _avoid.copyWith(tolls: v)),
         if (_mode == RouteMode.chill)
-          // Off = small roads only, however long.
-          chip(tr('Mix autoroute', 'Motorway mix'), !_avoid.motorways, (v) => _avoid.copyWith(motorways: !v))
+          SegmentedButton<bool>(
+            showSelectedIcon: false,
+            style: const ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            segments: [
+              ButtonSegment(value: true, label: Text(tr('Sans péage', 'No tolls'))),
+              ButtonSegment(value: false, label: Text(tr('Mix autoroute', 'Motorway mix'))),
+            ],
+            selected: {_avoid.tolls},
+            onSelectionChanged:
+                _loading ? null : (v) => _setAvoid(_avoid.copyWith(tolls: v.first, motorways: false)),
+          )
         else
-          chip(tr('Sans autoroute', 'No motorways'), _avoid.motorways, (v) => _avoid.copyWith(motorways: v)),
+          chip(tr('Sans péage', 'No tolls'), _avoid.tolls, (v) => _avoid.copyWith(tolls: v)),
         chip(tr('Sans ferry', 'No ferries'), _avoid.ferries, (v) => _avoid.copyWith(ferries: v)),
       ],
     );
