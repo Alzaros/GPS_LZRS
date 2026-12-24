@@ -152,7 +152,8 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
         if (!m.maneuver.startsWith('ARRIVE')) m,
       // A roundabout under way where [b] starts may be entered elsewhere by [a].
       for (final m in b.maneuvers)
-        (m.offsetMeters <= 0 ? m.withoutExit() : m).moved((meters) => meters + offset),
+        (m.offsetMeters <= 0 ? m.withoutExit() : m)
+            .moved((meters) => meters + offset, laterBy: a.travelTimeSeconds.toDouble()),
     ],
     traffic: [
       ...a.traffic,

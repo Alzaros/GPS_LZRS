@@ -8,6 +8,7 @@ import '../config.dart';
 import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
+import 'driving_pace.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
 import 'signals.dart';
@@ -23,6 +24,9 @@ class Maneuver {
   final String maneuver; // e.g. TURN_LEFT, ROUNDABOUT_RIGHT, KEEP_LEFT
   final String message;
 
+  /// Forecast driving time from the route start to here, when known.
+  final double? seconds;
+
   /// Roundabouts: which exit to take (1 = the first), null when unknown.
   final int? roundaboutExit;
 
@@ -30,15 +34,18 @@ class Maneuver {
   /// instruction stays up until there: the exits are counted inside.
   final double? exitMeters;
 
-  const Maneuver(this.offsetMeters, this.maneuver, this.message, {this.roundaboutExit, this.exitMeters});
+  const Maneuver(this.offsetMeters, this.maneuver, this.message, {this.seconds, this.roundaboutExit, this.exitMeters});
 
-  /// The same instruction on a route whose offsets are moved by [shift].
-  Maneuver moved(double Function(double) shift) => Maneuver(shift(offsetMeters), maneuver, message,
-      roundaboutExit: roundaboutExit, exitMeters: exitMeters == null ? null : shift(exitMeters!));
+  /// The same instruction on a route whose offsets are moved by [shift], and
+  /// reached [laterBy] seconds later (negative: sooner).
+  Maneuver moved(double Function(double) shift, {double laterBy = 0}) => Maneuver(shift(offsetMeters), maneuver, message,
+      seconds: seconds == null ? null : math.max(0, seconds! + laterBy),
+      roundaboutExit: roundaboutExit,
+      exitMeters: exitMeters == null ? null : shift(exitMeters!));
 
   /// The same instruction when the exit number can no longer be trusted: no
   /// number is better than a wrong one.
-  Maneuver withoutExit() => Maneuver(offsetMeters, maneuver, message);
+  Maneuver withoutExit() => Maneuver(offsetMeters, maneuver, message, seconds: seconds);
 }
 
 /// A slowed-down stretch (jam, accident, road works) along the route.
@@ -94,7 +101,13 @@ class RouteResult {
   final String label;
   final List<LatLon> points;
   final List<double> cumulated;
-  final int travelTimeSeconds;
+
+  /// Travel time as given by TomTom (or by our engine without traffic).
+  final int forecastSeconds;
+
+  /// [forecastSeconds] corrected by the driver's own pace (see [applyPace]):
+  /// the time shown, and the one routes are compared on.
+  int travelTimeSeconds;
   final int trafficDelaySeconds;
   final double lengthMeters;
   final double motorwayMeters;
@@ -143,7 +156,24 @@ class RouteResult {
     this.motorwayRanges = const [],
     this.tollRanges = const [],
     List<double>? cumulated,
-  }) : cumulated = cumulated ?? cumulativeDistances(points);
+  })  : forecastSeconds = travelTimeSeconds,
+        cumulated = cumulated ?? cumulativeDistances(points);
+
+  /// Where the forecast time is spent along the route.
+  late final TimeProfile profile = TimeProfile.of(this);
+  DrivingPace? _pace;
+
+  /// Corrects the travel time with the driver's [pace]. For live times only:
+  /// the pace is learned against them, not against our engine's.
+  void applyPace(DrivingPace pace) {
+    if (!pace.enabled || profile.pieces.isEmpty) return;
+    _pace = pace;
+    travelTimeSeconds = profile.between(0, cumulated.last, pace).round();
+  }
+
+  /// Driving time left from [along] meters.
+  int secondsLeft(double along) =>
+      cumulated.isEmpty ? 0 : profile.between(along, cumulated.last, _pace).round();
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
 
@@ -852,7 +882,7 @@ class RoutingService {
           ? RouteResult(
               label: r.label,
               points: r.points,
-              travelTimeSeconds: r.travelTimeSeconds,
+              travelTimeSeconds: r.forecastSeconds,
               trafficDelaySeconds: r.trafficDelaySeconds,
               lengthMeters: r.lengthMeters,
               motorwayMeters: r.motorwayMeters,
@@ -871,6 +901,7 @@ class RoutingService {
         await _tolls.price(out);
       }
       return out
+        ..applyPace(DrivingPace.current) // again: the speed limits may be new
         ..ownEngine = true
         ..liveTraffic = true
         ..majorRoadMeters = own.majorRoadMeters;
@@ -1065,6 +1096,7 @@ class RoutingService {
         offset,
         name,
         m['message'] as String? ?? '',
+        seconds: (m['travelTimeInSeconds'] as num?)?.toDouble(),
         roundaboutExit: exit != null && exit > 0 ? exit : null,
         exitMeters: ring ? roundaboutEnd(points, cumulated, offset) : null,
       ));
@@ -1084,7 +1116,7 @@ class RoutingService {
       motorwayRanges: motorwayRanges,
       tollRanges: tollRanges,
       cumulated: cumulated,
-    );
+    )..applyPace(DrivingPace.current);
   }
 }
 
@@ -1208,6 +1240,7 @@ RouteResult? sliceRoute(RouteResult route, double start, double end) {
   final points = sliceLine(route.points, route.cumulated, from, to);
   if (points.length < 2) return null;
   final share = total == 0 ? 0.0 : (to - from) / total;
+  final before = route.profile.between(0, from);
   double shift(double m) => (m - from).clamp(0.0, to - from).toDouble();
   List<(double, double)> ranges(List<(double, double)> all) => [
         for (final r in all)
@@ -1218,7 +1251,7 @@ RouteResult? sliceRoute(RouteResult route, double start, double end) {
   return RouteResult(
     label: route.label,
     points: points,
-    travelTimeSeconds: (route.travelTimeSeconds * share).round(),
+    travelTimeSeconds: route.profile.between(from, to).round(),
     trafficDelaySeconds: route.trafficDelaySeconds,
     lengthMeters: to - from,
     motorwayMeters: motorways.fold(0.0, (s, r) => s + r.$2 - r.$1),
@@ -1227,7 +1260,9 @@ RouteResult? sliceRoute(RouteResult route, double start, double end) {
       for (final m in route.maneuvers)
         if ((m.exitMeters ?? m.offsetMeters) > from && m.offsetMeters <= to)
           // Cut inside a roundabout: what follows may take another exit.
-          (m.exitMeters ?? 0) > to ? m.moved(shift).withoutExit() : m.moved(shift),
+          (m.exitMeters ?? 0) > to
+              ? m.moved(shift, laterBy: -before).withoutExit()
+              : m.moved(shift, laterBy: -before),
     ],
     traffic: [
       for (final t in route.traffic)

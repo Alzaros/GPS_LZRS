@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'config.dart';
 import 'i18n.dart';
 import 'map_screen.dart';
+import 'services/driving_pace.dart';
 import 'services/favorites.dart';
 
 Future<void> main() async {
@@ -20,6 +21,7 @@ Future<void> main() async {
   final settings = SettingsStore();
   L10n.apply(await settings.language());
   Config.tomtomKey = await settings.tomtomKey(Config.buildKey);
+  DrivingPace.current = await DrivingPace.load();
   runApp(const GpsPersoApp());
 }
 

@@ -18,6 +18,7 @@ import 'maneuver_arrow.dart';
 import 'map_overlays.dart';
 import 'navigation.dart';
 import 'route_line.dart';
+import 'services/driving_pace.dart';
 import 'services/favorites.dart';
 import 'services/geocoding.dart';
 import 'services/offline_routing.dart';
@@ -192,6 +193,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   String? _nextError;
   DateTime? _navStart;
   int _plannedSeconds = 0;
+
+  /// Learns the driver's own pace; [_fixTime] is the time of the last GPS fix.
+  final _paceRecorder = PaceRecorder();
+  DateTime? _fixTime;
 
   // The trip is kept on the phone while it lasts. Found again at startup,
   // it was cut short: [_interrupted] is offered until the driver answers.
@@ -399,6 +404,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   void _onPosition(Position p) {
     final first = _position == null;
     _position = LatLon(p.latitude, p.longitude);
+    _fixTime = p.timestamp;
     final speed = p.speed >= 0 ? p.speed * 3.6 : null;
     // The course is noise at walking pace: keep none rather than a wrong one.
     _heading = (speed ?? 0) >= 10 && p.heading >= 0 ? p.heading : null;
@@ -1081,6 +1087,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   void _stopNavigation() {
+    _learnPace();
+    _paceRecorder.stop();
     _rerouteTimer?.cancel();
     _keepTripTimer?.cancel();
     _tripStore.clear();
@@ -1283,14 +1291,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// Remaining time on the current route, from the share of distance left.
+  /// Remaining time on the current route.
   int _remainingSeconds() {
     final r = _plan?.chosen;
     final g = _guidance;
-    if (r == null || g == null || r.lengthMeters == 0) {
-      return r?.travelTimeSeconds ?? 0;
-    }
-    return (r.travelTimeSeconds * g.remainingMeters / r.lengthMeters).round();
+    if (r == null) return 0;
+    return g == null ? r.travelTimeSeconds : r.secondsLeft(g.alongMeters);
   }
 
   void _acceptProposal() {
@@ -1453,6 +1459,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     }
     _guidedRoute = route;
     _drawLines();
+    _recordPace(pos, route, g);
 
     if (g.remainingMeters < 30) {
       _beep();
@@ -1468,6 +1475,44 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _checkAlerts(g, route);
     _checkDangerZones(g);
     _checkTollStops();
+  }
+
+  void _recordPace(LatLon pos, RouteResult route, GuidanceState g) {
+    final time = _fixTime;
+    if (Demo.enabled || time == null || !DrivingPace.current.enabled) return;
+    _paceRecorder.add(pos, time, route,
+        along: g.alongMeters, distanceToRoute: g.distanceToRoute, speedKmh: _speedKmh);
+    // Saved along the way: iOS may close the app before the arrival.
+    if (_paceRecorder.measuredSeconds >= 900) _learnPace();
+  }
+
+  void _learnPace() {
+    final measured = _paceRecorder.take();
+    if (measured.isEmpty) return;
+    DrivingPace.current
+      ..learn(measured)
+      ..save();
+  }
+
+  /// "Learned from 3 h 20 of driving: town +8 %, road -2 %, motorway 0 %".
+  String _paceText(DrivingPace pace) {
+    if (!pace.enabled) return tr('Temps TomTom, sans correction', 'TomTom times, not corrected');
+    if (pace.learnedSeconds < 60) {
+      return tr('Rien d\'appris pour l\'instant. Tout reste sur ce téléphone.',
+          'Nothing learned yet. Everything stays on this phone.');
+    }
+    String kind(RoadKind k, String name) {
+      final percent = ((pace.factor(k) - 1) * 100).round();
+      return '$name ${percent > 0 ? '+' : ''}$percent %';
+    }
+
+    final kinds = [
+      kind(RoadKind.town, tr('ville', 'town')),
+      kind(RoadKind.country, tr('route', 'road')),
+      kind(RoadKind.motorway, tr('autoroute', 'motorway')),
+    ].join(', ');
+    return tr('Temps corrigés d\'après ${formatDuration(pace.learnedSeconds.round())} de conduite\u00A0: $kinds',
+        'Times corrected from ${formatDuration(pace.learnedSeconds.round())} of driving: $kinds');
   }
 
   /// Sound alert when approaching a reported slowdown on the route.
@@ -2066,6 +2111,31 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                     _settings.setTollAware(v);
                   },
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(tr('Apprendre mes temps de trajet', 'Learn my driving times')),
+                  subtitle: Text(_paceText(DrivingPace.current)),
+                  value: DrivingPace.current.enabled,
+                  onChanged: (v) {
+                    update(() => DrivingPace.current.enabled = v);
+                    DrivingPace.current.save();
+                    if (!v) {
+                      _paceRecorder
+                        ..stop()
+                        ..take();
+                    }
+                  },
+                ),
+                if (DrivingPace.current.stats.isNotEmpty)
+                  TextButton.icon(
+                    icon: const Icon(Icons.restart_alt),
+                    label: Text(tr('Oublier ce qui est appris', 'Forget what was learned')),
+                    onPressed: () {
+                      update(DrivingPace.current.stats.clear);
+                      DrivingPace.current.save();
+                      _paceRecorder.take();
+                    },
+                  ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.key),
@@ -2675,8 +2745,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
     if (_navigating) {
       final remaining = _guidance?.remainingMeters ?? r.lengthMeters;
-      final ratio = r.lengthMeters == 0 ? 0 : remaining / r.lengthMeters;
-      final secs = (r.travelTimeSeconds * ratio).round();
+      final secs = _remainingSeconds();
       final eta = DateTime.now().add(Duration(seconds: secs));
       return _sheet(
         Row(
