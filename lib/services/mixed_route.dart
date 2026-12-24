@@ -150,7 +150,7 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
       // The joining point is not an arrival.
       for (final m in a.maneuvers)
         if (!m.maneuver.startsWith('ARRIVE')) m,
-      for (final m in b.maneuvers) Maneuver(m.offsetMeters + offset, m.maneuver, m.message),
+      for (final m in b.maneuvers) m.moved((meters) => meters + offset),
     ],
     traffic: [
       ...a.traffic,

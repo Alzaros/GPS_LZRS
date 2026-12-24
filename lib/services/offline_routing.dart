@@ -234,6 +234,10 @@ class OfflineRouter {
         at((m['begin_shape_index'] as num).toInt()),
         maneuverName(type, m, next),
         m['instruction'] as String? ?? '',
+        roundaboutExit: type == _roundaboutEnter ? (m['roundabout_exit_count'] as num?)?.toInt() : null,
+        exitMeters: type == _roundaboutEnter && (next?['type'] as num?)?.toInt() == _roundaboutExit
+            ? at((next!['begin_shape_index'] as num).toInt())
+            : null,
       ));
     }
 

@@ -14,6 +14,7 @@ import 'demo_roads.dart';
 import 'drive_camera.dart';
 import 'geo.dart';
 import 'i18n.dart';
+import 'maneuver_arrow.dart';
 import 'map_overlays.dart';
 import 'navigation.dart';
 import 'route_line.dart';
@@ -2229,7 +2230,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               child: Row(children: [
-                Icon(maneuverIcon(g?.next?.maneuver), color: Colors.white),
+                SizedBox.square(
+                  dimension: 40,
+                  child: Center(child: ManeuverArrow(g?.next, size: 24, roundaboutSize: 40)),
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -2250,62 +2254,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildNavigationTop() {
-    final g = _guidance;
-    // Compact banner at the top, like Waze: it must never grow with the screen.
     return Align(
       alignment: Alignment.topCenter,
       child: Padding(
-      padding: const EdgeInsets.all(12),
-      child: Material(
-        color: const Color(0xFF1E88E5),
-        borderRadius: BorderRadius.circular(16),
-        elevation: 6,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          child: Row(
-            children: [
-              Icon(
-                maneuverIcon(g?.next?.maneuver),
-                color: Colors.white,
-                size: 44,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      g == null
-                          ? '…'
-                          : formatDistance(
-                              g.distanceToNext
-                                  .clamp(0, double.infinity)
-                                  .toDouble(),
-                            ),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 26,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    if (g?.next?.message.isNotEmpty ?? false)
-                      Text(
-                        g!.next!.message,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+        padding: const EdgeInsets.all(12),
+        child: NavigationBanner(_guidance),
       ),
     );
   }
