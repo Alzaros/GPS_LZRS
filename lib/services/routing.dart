@@ -22,7 +22,23 @@ class Maneuver {
   final double offsetMeters;
   final String maneuver; // e.g. TURN_LEFT, ROUNDABOUT_RIGHT, KEEP_LEFT
   final String message;
-  const Maneuver(this.offsetMeters, this.maneuver, this.message);
+
+  /// Roundabouts: which exit to take (1 = the first), null when unknown.
+  final int? roundaboutExit;
+
+  /// Roundabouts: where the exit is along the route, null when unknown. The
+  /// instruction stays up until there: the exits are counted inside.
+  final double? exitMeters;
+
+  const Maneuver(this.offsetMeters, this.maneuver, this.message, {this.roundaboutExit, this.exitMeters});
+
+  /// The same instruction on a route whose offsets are moved by [shift].
+  Maneuver moved(double Function(double) shift) => Maneuver(shift(offsetMeters), maneuver, message,
+      roundaboutExit: roundaboutExit, exitMeters: exitMeters == null ? null : shift(exitMeters!));
+
+  /// The same instruction when the exit number can no longer be trusted: no
+  /// number is better than a wrong one.
+  Maneuver withoutExit() => Maneuver(offsetMeters, maneuver, message);
 }
 
 /// A slowed-down stretch (jam, accident, road works) along the route.
@@ -1041,10 +1057,16 @@ class RoutingService {
     final guidance = route['guidance'] as Map<String, dynamic>?;
     for (final i in (guidance?['instructions'] as List? ?? const [])) {
       final m = i as Map<String, dynamic>;
+      final offset = (m['routeOffsetInMeters'] as num?)?.toDouble() ?? 0;
+      final name = (m['maneuver'] as String? ?? '').toUpperCase();
+      final ring = name.startsWith('ROUNDABOUT');
+      final exit = ring ? (m['roundaboutExitNumber'] as num?)?.toInt() : null;
       maneuvers.add(Maneuver(
-        (m['routeOffsetInMeters'] as num?)?.toDouble() ?? 0,
-        (m['maneuver'] as String? ?? '').toUpperCase(),
+        offset,
+        name,
         m['message'] as String? ?? '',
+        roundaboutExit: exit != null && exit > 0 ? exit : null,
+        exitMeters: ring ? roundaboutEnd(points, cumulated, offset) : null,
       ));
     }
 
@@ -1157,6 +1179,23 @@ List<LatLon> thinPoints(List<LatLon> points, List<double> cumulated, {required i
   return out;
 }
 
+/// Where a roundabout entered [entry] meters along the line is left. TomTom
+/// does not tell, so it is read from the shape: the first bend to the right
+/// after turning left around the island. Null when no such bend is near (a
+/// first exit, for example, never turns left).
+double? roundaboutEnd(List<LatLon> points, List<double> cumulated, double entry) {
+  var left = 0.0;
+  for (var i = 1; i + 1 < points.length; i++) {
+    if (cumulated[i] < entry - 5) continue;
+    if (cumulated[i] > entry + 250) return null;
+    final turn =
+        (bearingDegrees(points[i], points[i + 1]) - bearingDegrees(points[i - 1], points[i]) + 540) % 360 - 180;
+    if (turn < 0) left -= turn;
+    if (turn > 10 && left > 20) return cumulated[i];
+  }
+  return null;
+}
+
 /// What is left of [route] from [along] meters: same roads, every offset
 /// shifted. Null when nothing is left.
 RouteResult? remainingRoute(RouteResult route, double along) => sliceRoute(route, along, double.infinity);
@@ -1186,7 +1225,9 @@ RouteResult? sliceRoute(RouteResult route, double start, double end) {
     hasToll: route.tollRanges.isEmpty ? route.hasToll : tolls.isNotEmpty,
     maneuvers: [
       for (final m in route.maneuvers)
-        if (m.offsetMeters > from && m.offsetMeters <= to) Maneuver(shift(m.offsetMeters), m.maneuver, m.message),
+        if ((m.exitMeters ?? m.offsetMeters) > from && m.offsetMeters <= to)
+          // Cut inside a roundabout: what follows may take another exit.
+          (m.exitMeters ?? 0) > to ? m.moved(shift).withoutExit() : m.moved(shift),
     ],
     traffic: [
       for (final t in route.traffic)

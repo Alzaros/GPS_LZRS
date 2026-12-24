@@ -230,10 +230,15 @@ class OfflineRouter {
       final type = (m['type'] as num).toInt();
       if (type == _roundaboutExit || type == _start || type == _startRight || type == _startLeft) continue;
       final next = i + 1 < raw.length ? raw[i + 1] : null;
+      // A trip that ends inside the roundabout has no exit to count.
+      final leaves = type == _roundaboutEnter && (next?['type'] as num?)?.toInt() == _roundaboutExit;
+      final exit = leaves ? (m['roundabout_exit_count'] as num?)?.toInt() : null;
       maneuvers.add(Maneuver(
         at((m['begin_shape_index'] as num).toInt()),
         maneuverName(type, m, next),
         m['instruction'] as String? ?? '',
+        roundaboutExit: exit != null && exit > 0 ? exit : null,
+        exitMeters: leaves ? at((next!['begin_shape_index'] as num).toInt()) : null,
       ));
     }
 

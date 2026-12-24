@@ -151,6 +151,7 @@ class Demo {
           L10n.en
               ? 'Turn ${kinds[k - 1].contains('LEFT') ? 'left' : 'right'} onto ${_streets[k % _streets.length]}.'
               : 'Tournez à ${kinds[k - 1].contains('LEFT') ? 'gauche' : 'droite'} dans ${_streets[k % _streets.length]}.',
+          roundaboutExit: kinds[k - 1].startsWith('ROUNDABOUT') ? 1 : null,
         ),
       Maneuver(length, 'ARRIVE', tr('Vous êtes arrivé.', 'You have arrived.')),
     ];
