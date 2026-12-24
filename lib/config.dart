@@ -48,6 +48,12 @@ class Config {
   /// Distance (m) from the route beyond which we are considered off-route.
   static const offRouteMeters = 80.0;
 
+  /// Positions rougher than this (m) do not tell that the route was left.
+  static const roughFixMeters = 100.0;
+
+  /// No GPS news for this long during a trip: the car is parked.
+  static const breakAfter = Duration(minutes: 5);
+
   /// Max wait for one HTTP request (dead zones must not block rerouting).
   static const httpTimeout = Duration(seconds: 12);
 

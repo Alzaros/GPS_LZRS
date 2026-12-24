@@ -169,6 +169,29 @@ class RouteResult {
   })  : forecastSeconds = travelTimeSeconds,
         cumulated = cumulated ?? cumulativeDistances(points);
 
+  /// The same road as just given by the engine or TomTom: what was found out
+  /// since (toll, scenery, traffic lights, the driver's pace) is left out.
+  RouteResult copy() => RouteResult(
+        label: label,
+        points: points,
+        travelTimeSeconds: forecastSeconds,
+        trafficDelaySeconds: trafficDelaySeconds,
+        lengthMeters: lengthMeters,
+        motorwayMeters: motorwayMeters,
+        hasToll: hasToll,
+        maneuvers: maneuvers,
+        traffic: traffic,
+        speedLimits: speedLimits,
+        motorwayRanges: motorwayRanges,
+        tollRanges: tollRanges,
+        cumulated: cumulated,
+      )
+        ..ownEngine = ownEngine
+        ..liveTraffic = liveTraffic
+        ..majorRoadMeters = majorRoadMeters
+        ..majorRanges = majorRanges
+        ..primaryRanges = primaryRanges;
+
   /// Where the forecast time is spent along the route.
   late final TimeProfile profile = TimeProfile.of(this);
   DrivingPace? _pace;
@@ -255,8 +278,29 @@ class RoutingService {
   /// Normal never takes more than this times Rapide's time (Alban: 15 %).
   static const normalMaxRatio = 1.15;
 
+  /// The same while driving off the route: the driver is waiting.
+  static const urgentTimeout = Duration(seconds: 8);
+
   final http.Client _client;
   final TollSaverService _tolls;
+
+  /// The plan being computed is wanted at once: see [plan].
+  bool _urgent = false;
+
+  /// An urgent plan had no answer from TomTom: it is not asked again.
+  bool _unreachable = false;
+
+  /// Sends a TomTom request, or fails at once when TomTom was just found
+  /// unreachable during an urgent plan.
+  Future<http.Response> _send(Future<http.Response> Function() request) async {
+    if (_unreachable) throw RoutingException(tr('Pas de connexion.', 'No connection.'));
+    try {
+      return await request().timeout(_urgent ? urgentTimeout : Config.httpTimeout);
+    } catch (_) {
+      _unreachable = _urgent;
+      rethrow;
+    }
+  }
 
   /// Whether toll prices weigh in the plan being computed.
   bool _tollAware = false;
@@ -302,7 +346,9 @@ class RoutingService {
 
   /// The three modes at once, before departure: 3 routes per mode (9 in
   /// all), so switching mode is instant. [mode] is the one
-  /// shown first. Each mode uses its own [avoidFor]
+  /// shown first: it is computed before the others and given to [onFirst] as
+  /// soon as it is ready. Its first choice may still change in the end (see
+  /// [neverSlowerThan]). Each mode uses its own [avoidFor]
   /// (Chill: no motorway by default). A mode that fails is left out; if all
   /// fail, the error of [mode] is thrown.
   Future<Map<RouteMode, RoutePlan>> planAll(
@@ -312,28 +358,33 @@ class RoutingService {
     required int maxDetourPercent,
     required RouteAvoid Function(RouteMode) avoidFor,
     bool tollAware = false,
+    void Function(RoutePlan)? onFirst,
   }) async {
     final errors = <RouteMode, Object>{};
-    final plans = await Future.wait([
-      for (final m in RouteMode.values)
+    final out = <RouteMode, RoutePlan>{};
+    Future<void> compute(RouteMode m) async {
+      try {
         // A separate service per mode: plan() keeps per-request state.
-        (RoutingService(_client, _signals, _offline, _jams, _tolls)
+        out[m] = await (RoutingService(_client, _signals, _offline, _jams, _tolls)
               .._scenicTime = Duration(milliseconds: mode == RouteMode.chill ? 4000 : 2000))
             .plan(from, to,
                 mode: m,
                 maxDetourPercent: maxDetourPercent,
                 alternatives: true,
                 avoid: avoidFor(m),
-                tollAware: tollAware)
-            .then<RoutePlan?>((p) => p, onError: (Object e) {
-          errors[m] = e;
-          return null;
-        }),
+                tollAware: tollAware);
+      } catch (e) {
+        errors[m] = e;
+      }
+    }
+
+    await compute(mode);
+    final first = out[mode];
+    if (first != null) onFirst?.call(first);
+    await Future.wait([
+      for (final m in RouteMode.values)
+        if (m != mode) compute(m),
     ]);
-    final out = <RouteMode, RoutePlan>{
-      for (var i = 0; i < RouteMode.values.length; i++)
-        if (plans[i] != null) RouteMode.values[i]: plans[i]!,
-    };
     if (out.isEmpty) throw errors[mode] ?? errors.values.first;
     final fast = out[RouteMode.fast], normal = out[RouteMode.normal];
     if (fast != null && normal != null) {
@@ -361,6 +412,10 @@ class RoutingService {
   ///
   /// With [tollAware], Rapide weighs toll prices against time (see
   /// [driveCost]) and also looks for routes with less or no toll.
+  ///
+  /// [urgent]: the car has left its route. In a dead zone, our engine's route
+  /// is then given after one failed TomTom request instead of several in a
+  /// row; the next traffic refresh adds the live time.
   Future<RoutePlan> plan(
     LatLon from,
     LatLon to, {
@@ -371,6 +426,7 @@ class RoutingService {
     double? heading,
     int? arriveWithinSeconds,
     bool tollAware = false,
+    bool urgent = false,
   }) async {
     if (Demo.enabled) return Demo.plan(from, to, mode, alternatives: alternatives, avoid: avoid);
     _avoid = avoid;
@@ -378,6 +434,8 @@ class RoutingService {
     _heading = heading;
     _arriveWithin = arriveWithinSeconds;
     _maxLength = null;
+    _urgent = urgent;
+    _unreachable = false;
     final offline = _offline;
     RoutePlan? noTraffic;
     if (offline != null && await offline.isAvailable()) {
@@ -765,10 +823,9 @@ class RoutingService {
       byScore.reduce((a, b) => b.scenery!.prettyMeters > a.scenery!.prettyMeters ? b : a),
     };
     final finder = MixedRouteFinder(engine, avoid: avoid, heading: _heading, calm: found.profile);
-    double value(RouteResult r) => mixValue(r..scenery ??= Scenery.ofRoute(r, grid));
     final mixes = [
       for (final part in parts)
-        await finder.along(from, to, part, calmFirst, limitSeconds: limitSeconds, value: value),
+        await finder.along(from, to, part, calmFirst, limitSeconds: limitSeconds),
     ];
     return mixes.nonNulls.toList();
   }
@@ -795,6 +852,7 @@ class RoutingService {
   /// roads, fresh time and jams. Null when TomTom cannot tell (no network).
   Future<RouteResult?> refresh(RouteResult route, double along) async {
     if (Demo.enabled) return null;
+    _urgent = _unreachable = false;
     final own = route.ownEngine;
     final rest = remainingRoute(route, along);
     if (rest == null) return null;
@@ -813,6 +871,7 @@ class RoutingService {
       {RouteAvoid avoid = const RouteAvoid(), bool tollAware = false}) async {
     final engine = _offline;
     if (Demo.enabled || engine == null || !current.liveTraffic || !await engine.isAvailable()) return null;
+    _urgent = _unreachable = false;
     _tollAware = tollAware;
     final profile = switch (mode) {
       RouteMode.fast => EngineProfile.fastestNeutral.withAvoid(avoid),
@@ -924,9 +983,10 @@ class RoutingService {
   Future<RouteResult?> _avoidingJams(
       OfflineRouter engine, LatLon from, LatLon to, RouteResult main, EngineProfile profile) async {
     final jamsService = _jams;
-    if (jamsService == null || Config.tomtomKey.isEmpty) return null;
+    if (jamsService == null || Config.tomtomKey.isEmpty || _unreachable) return null;
     try {
-      final avoid = jamExclusions(await jamsService.around(main.points), main.points);
+      final jams = await jamsService.around(main.points).timeout(_urgent ? urgentTimeout : Config.httpTimeout);
+      final avoid = jamExclusions(jams, main.points);
       if (avoid.isEmpty) return null;
       final raw = (await engine.routes(from, to, profile, avoid: avoid, heading: _heading)).first;
       final r = await _withTraffic(raw);
@@ -950,7 +1010,7 @@ class RoutingService {
 
   Future<RouteResult?> _tryEngine(OfflineRouter engine, LatLon from, LatLon to, EngineProfile p) async {
     try {
-      return (await engine.routes(from, to, p)).first;
+      return (await engine.routes(from, to, p, attributes: false)).first; // only its length matters
     } on OfflineUnavailable {
       return null;
     }
@@ -979,7 +1039,8 @@ class RoutingService {
       }
       final keepLimits = r.speedLimits.isEmpty && own.speedLimits.isNotEmpty;
       final keepTolls = r.tollRanges.isEmpty && own.tollRanges.isNotEmpty;
-      final out = keepLimits || keepTolls
+      final keepManeuvers = r.maneuvers.isEmpty && own.maneuvers.isNotEmpty;
+      final out = keepLimits || keepTolls || keepManeuvers
           ? RouteResult(
               label: r.label,
               points: r.points,
@@ -988,7 +1049,7 @@ class RoutingService {
               lengthMeters: r.lengthMeters,
               motorwayMeters: r.motorwayMeters,
               hasToll: r.hasToll || keepTolls,
-              maneuvers: r.maneuvers.isEmpty ? own.maneuvers : r.maneuvers,
+              maneuvers: keepManeuvers ? own.maneuvers : r.maneuvers,
               traffic: r.traffic,
               speedLimits: keepLimits ? own.speedLimits : r.speedLimits,
               motorwayRanges: r.motorwayRanges,
@@ -1033,7 +1094,7 @@ class RoutingService {
       'language': [L10n.tomtomLanguage],
     });
     const headers = {'Content-Type': 'application/json'};
-    var res = await _client.post(uri, headers: headers, body: body).timeout(Config.httpTimeout);
+    var res = await _send(() => _client.post(uri, headers: headers, body: body));
     // Same fallback as _routes: some keys only have the Orbis API.
     if (res.statusCode == 403 || res.statusCode == 404) {
       final orbis = Uri.https('api.tomtom.com', '/maps/orbis/routing/calculateRoute/$locations/json', {
@@ -1041,7 +1102,7 @@ class RoutingService {
         'apiVersion': ['2'],
         'traffic': ['live'],
       });
-      res = await _client.post(orbis, headers: headers, body: body).timeout(Config.httpTimeout);
+      res = await _send(() => _client.post(orbis, headers: headers, body: body));
     }
     if (res.statusCode != 200) throw RoutingException('Route reconstruction failed (HTTP ${res.statusCode}).');
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
@@ -1116,7 +1177,7 @@ class RoutingService {
       'instructionsType': ['text'],
       'language': [L10n.tomtomLanguage],
     });
-    var res = await _client.get(classic).timeout(Config.httpTimeout);
+    var res = await _send(() => _client.get(classic));
 
     // 2) Fall back to the Orbis API if the key only has access to it.
     if (res.statusCode == 403 || res.statusCode == 404) {
@@ -1125,7 +1186,7 @@ class RoutingService {
         'apiVersion': ['2'],
         'traffic': ['live'],
       });
-      res = await _client.get(orbis).timeout(Config.httpTimeout);
+      res = await _send(() => _client.get(orbis));
     }
     if (res.statusCode != 200) {
       throw RoutingException(tr('Calcul impossible (${res.statusCode}).', 'Route calculation failed (${res.statusCode}).'));

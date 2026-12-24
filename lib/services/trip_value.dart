@@ -62,14 +62,27 @@ double extraToll(RouteResult current, RouteResult other) {
 
 /// Meters of [other] that are not on the roads of [current].
 double newRoadMeters(RouteResult current, RouteResult other) {
-  const step = 200.0;
+  const step = 200.0, near = 40.0;
   var off = 0, count = 0;
-  var nextAt = 0.0;
+  var nextAt = 0.0, last = 0.0; // last: where [other] was found on [current]
   for (var i = 0; i < other.points.length; i++) {
     if (other.cumulated[i] < nextAt) continue;
     nextAt = other.cumulated[i] + step;
     count++;
-    if (projectOnPolyline(other.points[i], current.points).distanceToLine > 40) off++;
+    // Most often a little further on the same road: the whole line is only
+    // searched when it is not.
+    final next = projectOnPolyline(other.points[i], current.points,
+        cumulated: current.cumulated, from: last - 1000, to: last + 1000);
+    if (next.distanceToLine <= near) {
+      last = next.alongMeters;
+      continue;
+    }
+    final any = projectOnPolyline(other.points[i], current.points, cumulated: current.cumulated);
+    if (any.distanceToLine > near) {
+      off++;
+    } else {
+      last = any.alongMeters;
+    }
   }
   return count == 0 ? double.infinity : other.lengthMeters * off / count;
 }

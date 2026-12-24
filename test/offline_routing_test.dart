@@ -209,8 +209,9 @@ void main() {
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
       // Shortest-distance reference + 3 fastest + 4 Chill variants, then the
-      // search for a prettier way: the dull line is told, nothing better.
-      expect(engine.requests.where((r) => !r.containsKey('linear_cost_factors')).length, 9);
+      // search for a prettier way, which starts from a known answer (not asked
+      // again): the dull line is told, nothing better.
+      expect(engine.requests.where((r) => !r.containsKey('linear_cost_factors')).length, 8);
       expect(engine.requests.last['linear_cost_factors'], isNotEmpty);
     });
 
