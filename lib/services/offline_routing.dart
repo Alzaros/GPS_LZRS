@@ -7,6 +7,7 @@ import '../geo.dart';
 import '../i18n.dart';
 import 'routing.dart';
 import 'scenic.dart';
+import 'traffic_jams.dart';
 
 /// Costing preferences sent to the on-device engine.
 ///
@@ -32,6 +33,9 @@ class EngineProfile {
   /// fully dull one takes 1 + [dullPush] times its time.
   final List<DullLine> dull;
   final double dullPush;
+
+  /// Live jams, counted slower for this request only.
+  final List<SlowLine> slow;
   const EngineProfile(
     this.label, {
     required this.useHighways,
@@ -44,6 +48,7 @@ class EngineProfile {
     this.alternates = 0,
     this.dull = const [],
     this.dullPush = 0,
+    this.slow = const [],
   });
 
   /// Rapide: fastest legal route, any road.
@@ -91,6 +96,7 @@ class EngineProfile {
         alternates: n,
         dull: dull,
         dullPush: dullPush,
+        slow: slow,
       );
 
   /// The same profile counting the [lines] slower (see [dull]).
@@ -106,6 +112,23 @@ class EngineProfile {
         alternates: alternates,
         dull: lines,
         dullPush: push,
+        slow: slow,
+      );
+
+  /// The same profile counting the jammed [lines] slower (see [slow]).
+  EngineProfile withSlow(List<SlowLine> lines) => EngineProfile(
+        label,
+        useHighways: useHighways,
+        useTolls: useTolls,
+        useDistance: useDistance,
+        shortest: shortest,
+        excludeTolls: excludeTolls,
+        excludeHighways: excludeHighways,
+        excludeFerries: excludeFerries,
+        alternates: alternates,
+        dull: dull,
+        dullPush: dullPush,
+        slow: lines,
       );
 
   /// The same profile with the per-trip exclusions added.
@@ -126,6 +149,7 @@ class EngineProfile {
       alternates: alternates,
       dull: dull,
       dullPush: dullPush,
+      slow: slow,
     );
   }
 }
@@ -169,8 +193,9 @@ class OfflineRouter {
     if (!await _engine.open()) throw OfflineUnavailable('no tiles');
     Future<List<RouteResult>> ask() => _ask(from, to, profile,
         avoid: avoid, heading: heading, attributes: attributes, attributesWithin: attributesWithin, strict: strict);
-    // Each search for pretty roads declares other dull lines: not worth keeping.
-    if (profile.dull.isNotEmpty) return ask();
+    // Each search for pretty roads declares other dull lines: not worth
+    // keeping. Jams must not be kept.
+    if (profile.dull.isNotEmpty || profile.slow.isNotEmpty) return ask();
     final key = '${profile.label} $attributes $attributesWithin '
         '${jsonEncode(buildRouteRequest(from, to, profile, avoid: avoid, heading: heading))}';
     final known = _answers.remove(key) ?? ask();
@@ -238,6 +263,30 @@ class OfflineRouter {
     return results;
   }
 
+  /// The roads of our map under [line], drawn on another map: their exact
+  /// shape and legal-speed time. Null when the engine finds none.
+  Future<({List<LatLon> points, double seconds})?> roadsUnder(List<LatLon> line) async {
+    try {
+      final json = await _engine.traceAttributes({
+        'shape': [for (final p in line) p.toJson()],
+        'shape_match': 'map_snap',
+        'costing': 'auto',
+        'filters': {
+          'attributes': ['edge.speed', 'edge.length', 'shape'],
+          'action': 'include',
+        },
+      });
+      var seconds = 0.0;
+      for (final e in (json['edges'] as List).cast<Map<String, dynamic>>()) {
+        seconds += (e['length'] as num) / (e['speed'] as num) * 3600;
+      }
+      final points = decodePolyline6(json['shape'] as String);
+      return points.length < 2 || !seconds.isFinite || seconds <= 0 ? null : (points: points, seconds: seconds);
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Map<String, dynamic> buildRouteRequest(LatLon from, LatLon to, EngineProfile p,
           {List<LatLon> avoid = const [], double? heading}) =>
       {
@@ -265,9 +314,10 @@ class OfflineRouter {
             if (p.excludeFerries) ...{'exclude_ferries': true, 'use_ferry': 0.0},
           },
         },
-        if (p.dull.isNotEmpty)
+        if (p.dull.isNotEmpty || p.slow.isNotEmpty)
           'linear_cost_factors': [
             for (final d in p.dull) {'shape': encodePolyline6(d.points), 'factor': 1 + d.dullness * p.dullPush},
+            for (final s in p.slow) {'shape': encodePolyline6(s.points), 'factor': s.factor},
           ],
         if (p.alternates > 0) 'alternates': p.alternates,
         'language': L10n.tomtomLanguage,

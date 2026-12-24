@@ -7,9 +7,9 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 - **Map**: OpenFreeMap styles (OpenStreetMap data), theme setting: Auto (dark between sunset and sunrise at the current position, computed on the phone), Light or Dark.
 - **Live traffic**: TomTom traffic flow overlay, toggle in settings.
 - **Own routing engine (Nouvelle-Aquitaine)**: [Valhalla](https://github.com/valhalla/valhalla) runs on the iPhone on an OpenStreetMap road graph bundled in the app, so the road choice follows our own preferences and works without a connection. When online, TomTom adds live traffic (travel time, jams, speed limits, guidance) along exactly those roads (route reconstruction). Outside the region, or if the engine fails, TomTom routing is used as before. The route card shows "moteur LZRS" when our engine chose the roads.
-  - Rapide: our fastest route, plus a variant that leaves out the streets TomTom reports as jammed or closed on it (TomTom Traffic Incidents, used per request and never stored), compete with TomTom's live-traffic alternatives; live travel time and toll price decide, then the traffic-light tie-break. This finds the empty side streets around a jam. Routes with no toll or only a part of it compete too.
+  - Rapide: our fastest route, plus our route computed again with every jam and closed road that TomTom reports in the area counted at its delay (TomTom Traffic Incidents placed on our roads for that calculation, `lib/services/jam_costs.dart`), so it does not leave one jam for another; both compete with TomTom's live-traffic alternatives; live travel time and toll price decide, then the traffic-light tie-break. This finds the empty side streets around a jam. Routes with no toll or only a part of it compete too.
   - Normal: fewer toll motorways and kilometres, never more than 15 % longer than Rapide.
-  - In every mode, minutes stuck in traffic count double when comparing routes (better to drive 10 more minutes than wait 10 in a jam), and when the chosen route is jammed, a variant avoiding the jammed streets is tried.
+  - In every mode, minutes stuck in traffic count double when comparing routes (better to drive 10 more minutes than wait 10 in a jam), and when the chosen route is jammed, the route is computed again with the jams of the area (jammed streets are simply left out when the engine cannot place them). A mix of small roads and motorway, and the small detours tried while driving, still work by leaving out the jammed streets.
   - Chill: small roads within the detour slider. When small roads all the way take too long, a mix is chosen: small roads then the motorway (or the reverse), e.g. Niort to Saintes on small roads, then the A10, whichever has the most pretty road within the slider. Bends, woods, water and villages are favoured, endless straight lines avoided (`ScenicTaste` in `lib/services/scenic.dart` holds every weight): the engine's route is judged piece by piece, its dull pieces are declared slower and it is asked again until nothing prettier is worth the time.
 - **Route modes**, picked on the route card before each trip (last choice remembered):
   - **Rapide**: best travel time with live traffic for its toll price, any road; TomTom alternatives compared.
@@ -44,12 +44,11 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
 
 - **Web preview** (`tool/build_web_preview.sh`): the same interface in a browser in demo mode (`--dart-define=DEMO=true`): simulated position in Bordeaux, sample search results, three simulated routes and a car that drives along the route. No network calls and no TomTom key, so the map has no streets. Used to check the interface before each iPhone build.
 
-- **TomTom free quota** (per month): 20,000 routing requests, 2,500 incident requests, 2,500 searches. Incidents are cached for 2 minutes and only asked when another route is searched; the app says so when the quota is spent.
+- **TomTom free quota** (per month): 20,000 routing requests, 2,500 incident requests, 2,500 searches. Incidents are only asked when another route is searched, shared by the modes computed together, and reused later only as long as TomTom's cache headers allow (2 minutes at most); the app says so when the quota is spent.
 
 ## Planned
 
 - Own routing engine for the rest of France (one Geofabrik extract per region in the tiles workflow).
-- Feed live TomTom jams into the engine's costs (today they only rank its routes).
 - CarPlay (requires a paid Apple developer account and an Apple entitlement).
 
 ## Setup
