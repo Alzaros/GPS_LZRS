@@ -12,7 +12,7 @@ void main() {
         jsonDecode(File('web/preview/roads.json').readAsStringSync()) as Map<String, dynamic>);
     const gambetta = LatLon(44.8412, -0.5800), bassins = LatLon(44.8659, -0.5552);
     final sw = Stopwatch()..start();
-    final routes = roads.routes(gambetta, bassins, RouteMode.fast, const RouteAvoid());
+    final routes = roads.routes(gambetta, bassins, RouteMode.normal, const RouteAvoid());
     sw.stop();
     expect(routes, isNotEmpty);
     final r = routes.first;
@@ -34,10 +34,10 @@ void main() {
     for (final m in RouteMode.values) {
       expect(sig(m).length, 3, reason: m.name);
     }
-    expect(sig(RouteMode.chill), isNot(sig(RouteMode.fast)));
+    expect(sig(RouteMode.chill), isNot(sig(RouteMode.normal)));
     // About 6 km across town: realistic city time, not legal-speed time.
     final fastest = roads
-        .routes(gambetta, merignac, RouteMode.fast, const RouteAvoid())
+        .routes(gambetta, merignac, RouteMode.normal, const RouteAvoid())
         .map((r) => r.travelTimeSeconds)
         .reduce((a, b) => a < b ? a : b);
     expect(fastest, inInclusiveRange(14 * 60, 25 * 60));

@@ -81,9 +81,9 @@ class Demo {
     if (streets != null && streets.contains(from) && streets.contains(to)) {
       final routes = streets.routes(from, to, mode, avoid);
       if (routes.isNotEmpty) {
-        // Each mode has its own 3 routes; Rapide lists them quickest first,
-        // the others keep their mode's preference order.
-        if (mode == RouteMode.fast) {
+        // Each mode has its own 3 routes; Normal lists them quickest first,
+        // Chill keeps its preference order.
+        if (mode == RouteMode.normal) {
           routes.sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
         }
         final chosen = routes.first;
@@ -95,7 +95,7 @@ class Demo {
     // Mode decides how fast and how "motorway" each variant is.
     final variants = <(double bend, double kmh, double motorway, String label)>[
       (0.0, mode == RouteMode.chill && avoid.motorways ? 55 : 70, 0.5, 'A'), // Chill: the motorway mix
-      (0.18, mode == RouteMode.fast ? 62 : 58, 0.2, 'B'),
+      (0.18, mode == RouteMode.normal ? 62 : 58, 0.2, 'B'),
       (-0.12, 50, 0.0, 'C'),
     ];
     final routes = [

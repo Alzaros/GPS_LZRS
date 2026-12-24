@@ -34,7 +34,7 @@ void main() {
       Object? error;
       try {
         await RoutingService(offline).plan(const LatLon(46.32, -0.46), const LatLon(44.84, -0.58),
-            mode: RouteMode.fast, maxDetourPercent: 40);
+            mode: RouteMode.normal, maxDetourPercent: 40);
       } catch (e) {
         error = e;
       }

@@ -67,6 +67,8 @@ class SavedTrip {
 
   factory SavedTrip.fromJson(Map<String, dynamic> j) {
     final avoids = j['avoids'] as Map<String, dynamic>;
+    // Saved by a version that still had the Rapide mode, now Normal.
+    if (j['mode'] == 'fast') avoids['normal'] = avoids['fast'];
     final latest = j['latestArrival'] as int?;
     final toll = j['tollPlan'] as Map<String, dynamic>?;
     return SavedTrip(

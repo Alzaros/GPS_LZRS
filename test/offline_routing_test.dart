@@ -268,14 +268,14 @@ void main() {
       expect(plan.chosen.travelTimeSeconds, 500);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
 
-    test('Rapide never lets a no-traffic engine time beat live TomTom times', () async {
+    test('Normal never lets a no-traffic engine time beat live TomTom times', () async {
       final engine = FakeEngine({1.0: trip(seconds: 600, km: 18)}); // rocade, empty-road time
       final client = MockClient((req) async {
         if (req.method == 'POST') return http.Response('forbidden', 403); // reconstruction refused
         return http.Response(tomtomRoute(2100, 46.0, delay: 900), 200); // live: 35 min
       });
       final service = RoutingService(client, null, OfflineRouter(engine));
-      final plan = await service.plan(from, to, mode: RouteMode.fast, maxDetourPercent: 10);
+      final plan = await service.plan(from, to, mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 2100);
       expect(plan.chosen.liveTraffic, isTrue);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
@@ -379,7 +379,7 @@ void main() {
       expect(((avoided['costing_options'] as Map)['auto'] as Map)['use_highways'], 0.0);
     }, skip: const String.fromEnvironment('TOMTOM_KEY').isEmpty ? 'needs --dart-define=TOMTOM_KEY=test' : false);
 
-    test('Rapide takes the small streets around a jam when TomTom says they are faster', () async {
+    test('Normal takes the small streets around a jam when TomTom says they are faster', () async {
       final engine = FakeEngine(
         {1.0: trip(seconds: 600, km: 7.7)},
         tripAvoidingJams: trip(seconds: 700, km: 8, via: const LatLon(46.003, 0.05)),
@@ -387,7 +387,7 @@ void main() {
       final client = jamClient(mainSeconds: 1200, mainDelay: 600, detourSeconds: 720);
       final service = RoutingService(client, null, OfflineRouter(engine), TrafficJamsService(client));
       final plan = await service.plan(const LatLon(46.0, 0.0), const LatLon(46.0, 0.1),
-          mode: RouteMode.fast, maxDetourPercent: 10);
+          mode: RouteMode.normal, maxDetourPercent: 10);
       expect(plan.chosen.travelTimeSeconds, 720);
       expect(plan.chosen.ownEngine, isTrue);
       final avoided = engine.requests.firstWhere((r) => r.containsKey('exclude_locations'));
@@ -403,13 +403,13 @@ void main() {
   });
 
   test('per-trip ticks become hard exclusions', () {
-    final p = EngineProfile.normal.withAvoid(const RouteAvoid(tolls: true, ferries: true));
+    final p = EngineProfile.balanced.withAvoid(const RouteAvoid(tolls: true, ferries: true));
     final auto = (OfflineRouter.buildRouteRequest(const LatLon(46, 0), const LatLon(46, 0.1), p)['costing_options']
         as Map)['auto'] as Map;
     expect(auto['exclude_tolls'], isTrue);
     expect(auto['exclude_ferries'], isTrue);
     expect(auto.containsKey('exclude_highways'), isFalse);
-    expect(identical(EngineProfile.normal.withAvoid(const RouteAvoid()), EngineProfile.normal), isTrue);
+    expect(identical(EngineProfile.balanced.withAvoid(const RouteAvoid()), EngineProfile.balanced), isTrue);
   });
 
   test('thinPoints keeps ends and caps the count', () {

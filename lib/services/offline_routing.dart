@@ -51,23 +51,17 @@ class EngineProfile {
     this.slow = const [],
   });
 
-  /// Rapide: fastest legal route, any road.
-  static const fastest = EngineProfile('Rapide', useHighways: 1.0);
+  /// Normal: fastest legal route, any road.
+  static const fastest = EngineProfile('Normal', useHighways: 1.0);
 
   /// The same without the motorway bias of `use_highways: 1`, which on some
   /// trips (Bordeaux-Limoges) is a quarter of an hour slower. The quicker of
   /// the two is the real fastest route.
-  static const fastestNeutral = EngineProfile('Rapide', useHighways: 0.5);
+  static const fastestNeutral = EngineProfile('Normal', useHighways: 0.5);
 
-  /// Normal: balanced between time and kilometres (fuel), main roads
-  /// welcome but not sought.
-  static const normal = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.4);
-
-  /// Normal with fewer toll motorways, tried first and kept only within
-  /// [RoutingService.normalMaxRatio]. Valhalla reacts to `use_tolls` in
-  /// steps: just under 0.5 a trip can lose half an hour, at 0.3 it leaves
-  /// every toll motorway (Niort-Bordeaux: 2 h 36 instead of 1 h 45).
-  static const normalFewerTolls = EngineProfile('Normal', useHighways: 0.5, useTolls: 0.45, useDistance: 0.4);
+  /// Balanced between time and kilometres, main roads welcome but not
+  /// sought. Its times are sometimes the quickest.
+  static const balanced = EngineProfile('Normal', useHighways: 0.5, useDistance: 0.4);
 
   /// Shortest distance: only the reference for the "never more than twice
   /// the distance" rule.
@@ -77,10 +71,10 @@ class EngineProfile {
   /// a lot". The route with the least motorway / trunk / N-road within the
   /// detour slider is kept.
   static const chill = [
-    EngineProfile('Chill', useHighways: 0.0, useTolls: 0.2, useDistance: 0.3),
-    EngineProfile('Chill', useHighways: 0.0, useTolls: 0.2),
-    EngineProfile('Chill', useHighways: 0.1, useTolls: 0.3),
-    EngineProfile('Chill', useHighways: 0.3, useTolls: 0.4),
+    EngineProfile('Balade', useHighways: 0.0, useTolls: 0.2, useDistance: 0.3),
+    EngineProfile('Balade', useHighways: 0.0, useTolls: 0.2),
+    EngineProfile('Balade', useHighways: 0.1, useTolls: 0.3),
+    EngineProfile('Balade', useHighways: 0.3, useTolls: 0.4),
   ];
 
   /// The same profile asking the engine for [n] alternates as well.
@@ -209,7 +203,7 @@ class OfflineRouter {
     }
   }
 
-  /// Latest answers. The three modes ask for many identical routes, one after
+  /// Latest answers. Both modes ask for many identical routes, one after
   /// the other since the engine handles one request at a time.
   final _answers = <String, Future<List<RouteResult>>>{};
   static const _maxAnswers = 80;

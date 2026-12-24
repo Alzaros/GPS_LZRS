@@ -40,9 +40,9 @@ class MixedRouteFinder {
   /// [calm] replaces the plain Chill profile for the small-road part.
   MixedRouteFinder(this._engine, {RouteAvoid avoid = const RouteAvoid(), this.heading, EngineProfile? calm})
       : _calm = calm ?? EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
-        // The motorway part: this profile is as quick as Rapide's or quicker
+        // The motorway part: this profile is as quick as Normal's or quicker
         // on real trips, with fewer kilometres.
-        _fast = EngineProfile.normal.withAvoid(avoid);
+        _fast = EngineProfile.balanced.withAvoid(avoid);
 
   /// Up to two mixes (small roads first, small roads last) within
   /// [limitSeconds] at legal speeds. [calm] is the small-road route when it
@@ -204,7 +204,7 @@ bool turnsBack(RouteResult first, RouteResult second) {
 RouteResult joinRoutes(RouteResult a, RouteResult b) {
   final offset = a.cumulated.last;
   return RouteResult(
-    label: a.label == b.label ? a.label : 'Chill',
+    label: a.label == b.label ? a.label : 'Balade',
     points: [...a.points, ...b.points.skip(1)],
     travelTimeSeconds: a.travelTimeSeconds + b.travelTimeSeconds,
     trafficDelaySeconds: a.trafficDelaySeconds + b.trafficDelaySeconds,

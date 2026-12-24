@@ -324,8 +324,7 @@ class DemoRoads {
 
   /// Up to three different routes for the trip in [mode]. A route's time
   /// does not depend on the mode (same streets, same time); the mode decides
-  /// which streets are sought: Rapide the quickest, Normal main roads on a
-  /// short line, Chill small streets.
+  /// which streets are sought: Normal the quickest, Chill small streets.
   List<RouteResult> routes(LatLon a, LatLon b, RouteMode mode, RouteAvoid avoid) {
     List<double> w(List<double> base) => [
           avoid.motorways ? 50.0 : base[0],
@@ -333,8 +332,7 @@ class DemoRoads {
         ];
     // Road classes: motorway, trunk, primary, secondary, tertiary, local.
     final weight = switch (mode) {
-      RouteMode.fast => w([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
-      RouteMode.normal => w([1.3, 1.1, 1.0, 1.0, 1.15, 1.35]),
+      RouteMode.normal => w([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
       RouteMode.chill => w([3.0, 2.5, 1.6, 1.1, 1.0, 1.0]),
     };
     final from = _nearest(a), to = _nearest(b);
