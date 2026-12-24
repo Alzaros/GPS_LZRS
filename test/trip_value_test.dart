@@ -13,7 +13,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:valhalla_router/valhalla_router.dart';
 
 import 'live_reroute_test.dart' show line, needsKey;
-import 'offline_routing_test.dart' show encodePolyline6;
 
 /// A trip of [minutes] with a toll, on its own road unless [lat] is 46.
 RouteResult trip(int minutes, {double toll = 0, double lat = 46.02, int delay = 0}) =>

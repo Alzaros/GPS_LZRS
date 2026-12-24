@@ -10,6 +10,7 @@ import '../geo.dart';
 import '../i18n.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
+import 'scenic.dart';
 import 'signals.dart';
 import 'tolls.dart';
 import 'traffic_jams.dart';
@@ -111,6 +112,15 @@ class RouteResult {
   /// Meters on motorway, trunk or A../N.. roads (own engine only; null when
   /// unknown). Chill keeps the route with the least of it.
   double? majorRoadMeters;
+
+  /// The same as [start, end] meters (own engine only).
+  List<(double, double)> majorRanges = const [];
+
+  /// Primary roads that are not in [majorRanges] (own engine only).
+  List<(double, double)> primaryRanges = const [];
+
+  /// How pretty the road is, null when it was not judged (Chill only).
+  Scenery? scenery;
   String? trafficIssue;
 
   RouteResult({
@@ -207,6 +217,10 @@ class RoutingService {
 
   int _cost(RouteResult r) => driveCost(r, tollAware: _tollAware);
 
+  /// Longest search for pretty roads (Chill): short by default, a new route
+  /// while driving cannot wait.
+  Duration _scenicTime = const Duration(milliseconds: 1200);
+
   /// Car's direction in degrees for the plan being computed, or null.
   double? _heading;
 
@@ -241,7 +255,8 @@ class RoutingService {
         _tolls = tolls ?? TollSaverService();
 
   /// The three modes at once, before departure: 3 routes per mode (9 in
-  /// all), so switching mode is instant. Each mode uses its own [avoidFor]
+  /// all), so switching mode is instant. [mode] is the one
+  /// shown first. Each mode uses its own [avoidFor]
   /// (Chill: no motorway by default). A mode that fails is left out; if all
   /// fail, the error of [mode] is thrown.
   Future<Map<RouteMode, RoutePlan>> planAll(
@@ -256,7 +271,8 @@ class RoutingService {
     final plans = await Future.wait([
       for (final m in RouteMode.values)
         // A separate service per mode: plan() keeps per-request state.
-        RoutingService(_client, _signals, _offline, _jams, _tolls)
+        (RoutingService(_client, _signals, _offline, _jams, _tolls)
+              .._scenicTime = Duration(milliseconds: mode == RouteMode.chill ? 4000 : 2000))
             .plan(from, to,
                 mode: m,
                 maxDetourMinutes: maxDetourMinutes,
@@ -568,30 +584,85 @@ class RoutingService {
       for (var i = 0; i < profiles.length; i++)
         for (final r in variants[i]) r: profiles[i].withAlternates(0),
     };
-    // The main routes before the alternates, to spare TomTom requests.
-    final calmRaws = distinctRoutes([
-      for (final v in variants) ...v.take(1),
-      for (final v in variants) ...v.skip(1),
-    ]).take(alternatives ? 4 : 3).toList();
-
     final fastest = await _withTraffic(fastRaw);
     final limit = _chillLimit(fastest, maxDetourMinutes);
-    final mixes = avoid.motorways
+    // The limit at legal speeds, to sort routes before asking for traffic.
+    final spare = limit - jamAwareSeconds(fastest);
+    final legalLimit = fastRaw.travelTimeSeconds + spare;
+
+    // The same roads with bends, nature and villages favoured.
+    final grid = await NatureGrid.load();
+    final plain = [for (final v in variants) ...v.take(1), for (final v in variants) ...v.skip(1)];
+    // Small roads all the way are too long: only the small-road part of a
+    // mix is worth the search.
+    final mixOnly = !avoid.motorways && plain.isNotEmpty && plain.every((r) => r.travelTimeSeconds > legalLimit);
+    final scenicRoutes = <RouteResult>[];
+    if (!mixOnly) {
+      final found = await ScenicFinder(engine, grid, maxTime: _scenicTime)
+          .find(from, to, profiles.first.withAlternates(0), limitSeconds: legalLimit, heading: _heading);
+      // Some trials go far: not offered when much slower than the plain way.
+      final slowest = plain.isEmpty ? legalLimit : math.max(legalLimit, (plain.first.travelTimeSeconds * 1.2).round());
+      for (final r in found.routes.where((r) => r.travelTimeSeconds <= slowest)) {
+        await _tolls.price(r);
+        profileOf[r] = found.profile;
+        scenicRoutes.add(r);
+      }
+    }
+    // Routes whose big roads are unknown would look pretty: last.
+    int byScore(RouteResult a, RouteResult b) => (a.majorRoadMeters == null) == (b.majorRoadMeters == null)
+        ? chillScore(a).compareTo(chillScore(b))
+        : (a.majorRoadMeters == null ? 1 : -1);
+    List<RouteResult> ranked(Iterable<RouteResult> routes) {
+      for (final r in routes) {
+        r.scenery ??= Scenery.ofRoute(r, grid);
+      }
+      final ok = routes.where((r) => r.travelTimeSeconds <= legalLimit && _fits(r)).toList()..sort(byScore);
+      return distinctRoutes([...ok, ...routes.where((r) => !ok.contains(r))]);
+    }
+
+    // Best first, few enough to spare TomTom requests. The plain main route
+    // stays in: it is the quickest small-road one if traffic changes all.
+    final sorted = ranked([...scenicRoutes, ...plain]);
+    final calmRaws = distinctRoutes([...sorted.take(alternatives ? 3 : 2), ...plain.take(1), ...sorted.skip(2)])
+        .take(alternatives ? 4 : 3)
+        .toList();
+
+    bool within(RouteResult r) => jamAwareSeconds(r) <= limit && _fits(r);
+    final finder = MixedRouteFinder(engine, avoid: avoid, heading: _heading);
+    final plainMixes = avoid.motorways
         ? const <MixedRoute>[]
-        : await _mixes(engine, from, to, fastRaw, limit - jamAwareSeconds(fastest), avoid,
-            calm: calmRaws.isEmpty ? null : calmRaws.first);
+        : await _mixes(engine, from, to, fastRaw, spare, avoid,
+            calm: plain.isEmpty ? null : plain.first, finder: finder);
+    final allMixes = [
+      if (mixOnly && fastRaw.motorwayMeters >= MixedRouteFinder.minMotorwayMeters && spare >= 120)
+        for (final calmFirst in const [true, false])
+          ...await _scenicMixes(engine, finder, from, to, plain.first, calmFirst, legalLimit, avoid, grid, _scenicTime * 0.5),
+      ...plainMixes,
+    ];
+    for (final m in allMixes) {
+      m.route.scenery ??= Scenery.ofRoute(m.route, grid);
+    }
+    int byValue(RouteResult a, RouteResult b) => mixValue(b).compareTo(mixValue(a));
+    final mixOrder = distinctRoutes([for (final m in allMixes) m.route]..sort(byValue));
+    final sortedMixes = [for (final r in mixOrder) allMixes.firstWhere((m) => identical(m.route, r))];
+    // The best one, the best one with the small roads at the other end of the
+    // trip, then the next best.
+    final mixes = {
+      ...sortedMixes.take(1),
+      ...sortedMixes.where((m) => m.calmFirst != sortedMixes.first.calmFirst).take(1),
+      ...sortedMixes,
+    }.take(3).toList();
 
     final calm = await Future.wait(calmRaws.map(_withTraffic));
     final mixed = await Future.wait(mixes.map((m) => _withTraffic(m.route)));
-    bool within(RouteResult r) => jamAwareSeconds(r) <= limit && _fits(r);
-    RouteResult? best(List<RouteResult> l) {
-      final ok = l.where(within).toList()..sort((a, b) => chillScore(a).compareTo(chillScore(b)));
+    RouteResult? best(List<RouteResult> l, int Function(RouteResult, RouteResult) order) {
+      final ok = l.where(within).toList()..sort(order);
       return ok.isEmpty ? null : ok.first;
     }
 
     // Small roads all the way when they fit the slider, else the mix.
-    var small = best(calm);
-    final mix = small == null ? best(mixed) : null;
+    var small = best(calm, byScore);
+    final mix = small == null ? best(mixed, byValue) : null;
     if (small == null && avoid.motorways) {
       // Motorways ticked off: too slow for the slider, but it is what was asked.
       if (calm.isEmpty) throw OfflineUnavailable('no route without motorway');
@@ -617,14 +688,42 @@ class RoutingService {
   /// than [fastRaw] at legal speeds. None when the fastest route has no real
   /// motorway stretch.
   Future<List<MixedRoute>> _mixes(OfflineRouter engine, LatLon from, LatLon to, RouteResult fastRaw,
-      int extraSeconds, RouteAvoid avoid, {RouteResult? calm}) async {
+      int extraSeconds, RouteAvoid avoid, {RouteResult? calm, MixedRouteFinder? finder}) async {
     if (fastRaw.motorwayMeters < MixedRouteFinder.minMotorwayMeters || extraSeconds < 120) return const [];
     try {
-      return await MixedRouteFinder(engine, avoid: avoid, heading: _heading)
+      return await (finder ?? MixedRouteFinder(engine, avoid: avoid, heading: _heading))
           .find(from, to, limitSeconds: fastRaw.travelTimeSeconds + extraSeconds, calm: calm);
     } on OfflineUnavailable {
       return const [];
     }
+  }
+
+  /// Mixes whose small-road part, first or last, is looked for among pretty
+  /// roads. [calm]: the plain small-road route of the whole trip.
+  Future<List<MixedRoute>> _scenicMixes(OfflineRouter engine, MixedRouteFinder plain, LatLon from, LatLon to,
+      RouteResult calm, bool calmFirst, int limitSeconds, RouteAvoid avoid, NatureGrid? grid, Duration maxTime) async {
+    final far = await plain.farthest(from, to, calm, calmFirst, limitSeconds);
+    if (far == null) return const [];
+    final partLimit = limitSeconds - far.fastSeconds;
+    final found = await ScenicFinder(engine, grid, maxTime: maxTime).find(calmFirst ? from : far.via,
+        calmFirst ? far.via : to, EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
+        limitSeconds: partLimit, heading: calmFirst ? _heading : null);
+    if (found.routes.isEmpty) return const [];
+    // The best compromise, the best one that fits as it is, and the one with
+    // the most pretty road, which may do once cut short.
+    final byScore = [...found.routes]..sort((a, b) => chillScore(a).compareTo(chillScore(b)));
+    final parts = {
+      byScore.first,
+      ...byScore.where((r) => r.travelTimeSeconds <= partLimit).take(1),
+      byScore.reduce((a, b) => b.scenery!.prettyMeters > a.scenery!.prettyMeters ? b : a),
+    };
+    final finder = MixedRouteFinder(engine, avoid: avoid, heading: _heading, calm: found.profile);
+    double value(RouteResult r) => mixValue(r..scenery ??= Scenery.ofRoute(r, grid));
+    final mixes = [
+      for (final part in parts)
+        await finder.along(from, to, part, calmFirst, limitSeconds: limitSeconds, value: value),
+    ];
+    return mixes.nonNulls.toList();
   }
 
   /// [_bypassJamsOn] for a mix: only its motorway part is looked at again,
@@ -636,7 +735,8 @@ class RoutingService {
     try {
       final jams = jamExclusions(await jamsService.around(route.points), route.points);
       if (jams.isEmpty) return route;
-      final raw = await MixedRouteFinder(engine, avoid: avoid, heading: _heading).rebuild(from, to, mix, jams);
+      final raw = await MixedRouteFinder(engine, avoid: avoid, heading: _heading, calm: mix.calm)
+          .rebuild(from, to, mix, jams);
       final r = await _withTraffic(raw);
       return identical(r, raw) ? route : _better(route, r);
     } catch (_) {
@@ -857,7 +957,10 @@ class RoutingService {
       return out
         ..ownEngine = true
         ..liveTraffic = true
-        ..majorRoadMeters = own.majorRoadMeters;
+        ..majorRoadMeters = own.majorRoadMeters
+        ..majorRanges = own.majorRanges
+        ..primaryRanges = own.primaryRanges
+        ..scenery = own.scenery;
     } catch (e) {
       own.trafficIssue = '$e';
       return own;
@@ -1072,10 +1175,17 @@ class RoutingService {
 /// negligible). 20 s/km: avoiding 10 km of nationale is worth 3 min 20.
 const bigRoadSecondsPerKm = 20;
 
-/// Chill score of [r]: live time (jams counted double) plus the big-road
-/// coefficient. Lower is better.
+/// Chill score of [r]: live time (jams counted double), plus the big-road
+/// coefficient, plus what its dull parts cost. Lower is better.
 int chillScore(RouteResult r) =>
-    jamAwareSeconds(r) + ((r.majorRoadMeters ?? r.motorwayMeters) / 1000 * bigRoadSecondsPerKm).round();
+    jamAwareSeconds(r) + ((r.majorRoadMeters ?? r.motorwayMeters) / 1000 * bigRoadSecondsPerKm).round() +
+    ((r.scenery?.dullSeconds(r) ?? 0) * ScenicTaste.boredom).round();
+
+/// What a mix of small roads and motorway is worth, in meters of pretty road:
+/// its time only has to fit the slider. Higher is better.
+double mixValue(RouteResult r) =>
+    (r.scenery?.prettyMeters ?? 0) +
+    (r.lengthMeters - (r.majorRoadMeters ?? r.motorwayMeters)) * ScenicTaste.plainSmallRoad;
 
 /// True when [r] is a near copy of [k]: same length within 0.5% and same
 /// time within 2%, and the same toll.
@@ -1200,7 +1310,10 @@ RouteResult? sliceRoute(RouteResult route, double start, double end) {
     ],
     motorwayRanges: motorways,
     tollRanges: tolls,
-  )..majorRoadMeters = route.majorRoadMeters == null ? null : route.majorRoadMeters! * share;
+  )
+    ..majorRoadMeters = route.majorRoadMeters == null ? null : route.majorRoadMeters! * share
+    ..majorRanges = ranges(route.majorRanges)
+    ..primaryRanges = ranges(route.primaryRanges);
 }
 
 /// Points in the middle of the segments of [line], at least [spacing] meters

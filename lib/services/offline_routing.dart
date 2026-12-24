@@ -4,6 +4,7 @@ import 'package:valhalla_router/valhalla_router.dart';
 import '../geo.dart';
 import '../i18n.dart';
 import 'routing.dart';
+import 'scenic.dart';
 
 /// Costing preferences sent to the on-device engine.
 ///
@@ -24,6 +25,11 @@ class EngineProfile {
   final bool excludeHighways;
   final bool excludeFerries;
   final int alternates;
+
+  /// Dull roads, counted slower than they are so that prettier ones win: a
+  /// fully dull one takes 1 + [dullPush] times its time.
+  final List<DullLine> dull;
+  final double dullPush;
   const EngineProfile(
     this.label, {
     required this.useHighways,
@@ -34,6 +40,8 @@ class EngineProfile {
     this.excludeHighways = false,
     this.excludeFerries = false,
     this.alternates = 0,
+    this.dull = const [],
+    this.dullPush = 0,
   });
 
   /// Rapide: fastest legal route, any road.
@@ -79,6 +87,23 @@ class EngineProfile {
         excludeHighways: excludeHighways,
         excludeFerries: excludeFerries,
         alternates: n,
+        dull: dull,
+        dullPush: dullPush,
+      );
+
+  /// The same profile counting the [lines] slower (see [dull]).
+  EngineProfile withDull(List<DullLine> lines, double push) => EngineProfile(
+        label,
+        useHighways: useHighways,
+        useTolls: useTolls,
+        useDistance: useDistance,
+        shortest: shortest,
+        excludeTolls: excludeTolls,
+        excludeHighways: excludeHighways,
+        excludeFerries: excludeFerries,
+        alternates: alternates,
+        dull: lines,
+        dullPush: push,
       );
 
   /// The same profile with the per-trip exclusions added.
@@ -97,6 +122,8 @@ class EngineProfile {
       excludeHighways: excludeHighways || motorways,
       excludeFerries: excludeFerries || ferries,
       alternates: alternates,
+      dull: dull,
+      dullPush: dullPush,
     );
   }
 }
@@ -124,13 +151,20 @@ class OfflineRouter {
   /// [heading] (degrees) is the car's direction: the route starts that way
   /// when the road allows it. [attributes] false skips road classes and
   /// speed limits, for trial routes where only the time matters.
+  ///
+  /// The engine refuses the whole request when it cannot follow one of the
+  /// profile's dull roads (a closed street on it, for example): the route is
+  /// then computed without them, unless [strict].
   Future<List<RouteResult>> routes(LatLon from, LatLon to, EngineProfile profile,
-      {List<LatLon> avoid = const [], double? heading, bool attributes = true}) async {
+      {List<LatLon> avoid = const [], double? heading, bool attributes = true, bool strict = false}) async {
     if (!await _engine.open()) throw OfflineUnavailable('no tiles');
     final Map<String, dynamic> json;
     try {
       json = await _engine.route(buildRouteRequest(from, to, profile, avoid: avoid, heading: heading));
     } on PlatformException catch (e) {
+      if (profile.dull.isNotEmpty && !strict) {
+        return routes(from, to, profile.withDull(const [], 0), avoid: avoid, heading: heading, attributes: attributes);
+      }
       throw OfflineUnavailable(e.message ?? e.code);
     }
     final results = <RouteResult>[];
@@ -192,6 +226,10 @@ class OfflineRouter {
             if (p.excludeFerries) ...{'exclude_ferries': true, 'use_ferry': 0.0},
           },
         },
+        if (p.dull.isNotEmpty)
+          'linear_cost_factors': [
+            for (final d in p.dull) {'shape': encodePolyline6(d.points), 'factor': 1 + d.dullness * p.dullPush},
+          ],
         if (p.alternates > 0) 'alternates': p.alternates,
         'language': L10n.tomtomLanguage,
         'units': 'kilometers',
@@ -239,6 +277,7 @@ class OfflineRouter {
 
     var motorway = 0.0;
     var major = 0.0;
+    final majorRanges = <(double, double)>[], primaryRanges = <(double, double)>[];
     var hasToll = summary['has_toll'] == true;
     final motorwayRanges = <(double, double)>[];
     final tollRanges = <(double, double)>[];
@@ -254,7 +293,12 @@ class OfflineRouter {
         motorway += end - start;
         _extend(motorwayRanges, start, end);
       }
-      if (isMajorRoad(e)) major += end - start;
+      if (isMajorRoad(e)) {
+        major += end - start;
+        _extend(majorRanges, start, end);
+      } else if (e['road_class'] == 'primary') {
+        _extend(primaryRanges, start, end);
+      }
       final limit = displayedLimit((e['speed_limit'] as num?)?.toInt());
       // 0 = unknown, 255 = unlimited in Valhalla.
       if (limit != null && limit > 0 && limit < 255) {
@@ -284,7 +328,9 @@ class OfflineRouter {
     return result
       ..ownEngine = true
       ..liveTraffic = false
-      ..majorRoadMeters = major;
+      ..majorRoadMeters = attributes == null ? null : major
+      ..majorRanges = majorRanges
+      ..primaryRanges = primaryRanges;
   }
 
   /// Legal limit for an engine limit. The tiles count 30 km/h streets as
@@ -401,4 +447,27 @@ List<LatLon> decodePolyline6(String encoded) {
     points.add(LatLon(lat / 1e6, lon / 1e6));
   }
   return points;
+}
+
+/// Reverse of [decodePolyline6].
+String encodePolyline6(List<LatLon> points) {
+  final out = StringBuffer();
+  var lastLat = 0, lastLon = 0;
+  void write(int v) {
+    var n = v < 0 ? ~(v << 1) : v << 1;
+    while (n >= 0x20) {
+      out.writeCharCode((0x20 | (n & 0x1f)) + 63);
+      n >>= 5;
+    }
+    out.writeCharCode(n + 63);
+  }
+
+  for (final p in points) {
+    final lat = (p.lat * 1e6).round(), lon = (p.lon * 1e6).round();
+    write(lat - lastLat);
+    write(lon - lastLon);
+    lastLat = lat;
+    lastLon = lon;
+  }
+  return out.toString();
 }

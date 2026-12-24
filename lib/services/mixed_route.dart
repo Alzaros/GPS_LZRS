@@ -12,8 +12,15 @@ class MixedRoute {
 
   /// True for small roads first, then motorway.
   final bool calmFirst;
-  const MixedRoute(this.route, this.via, this.calmFirst);
+
+  /// Profile of the small-road part.
+  final EngineProfile calm;
+  const MixedRoute(this.route, this.via, this.calmFirst, this.calm);
 }
+
+/// Where the small roads meet the fast one, the time of the fast part and the
+/// rank of this share among those tried.
+typedef Junction = ({LatLon via, int fastSeconds, int index});
 
 /// Finds mixes such as "small roads from Niort to Saintes, then the A10":
 /// the longest small-road part that still fits the time allowed, at the
@@ -30,8 +37,9 @@ class MixedRouteFinder {
   final EngineProfile _fast;
   final double? heading;
 
-  MixedRouteFinder(this._engine, {RouteAvoid avoid = const RouteAvoid(), this.heading})
-      : _calm = EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
+  /// [calm] replaces the plain Chill profile for the small-road part.
+  MixedRouteFinder(this._engine, {RouteAvoid avoid = const RouteAvoid(), this.heading, EngineProfile? calm})
+      : _calm = calm ?? EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
         // The motorway part: this profile is as quick as Rapide's or quicker
         // on real trips, with fewer kilometres.
         _fast = EngineProfile.normal.withAvoid(avoid);
@@ -49,41 +57,79 @@ class MixedRouteFinder {
     return out;
   }
 
-  Future<MixedRoute?> _longest(
+  /// The longest small-road part of [base] (kept from its start with
+  /// [calmFirst], else to its end) that fits [limitSeconds] with the fast
+  /// road after or before it: where they meet, and the time of the fast part.
+  /// Every share is tried from the longest one: the total does not grow
+  /// evenly, it drops near a motorway entrance.
+  Future<Junction?> farthest(LatLon from, LatLon to, RouteResult base, bool calmFirst, int limitSeconds) =>
+      _known[(base, calmFirst, limitSeconds)] ??= _farthest(from, to, base, calmFirst, limitSeconds);
+
+  final _known = <(RouteResult, bool, int), Future<Junction?>>{};
+
+  Future<Junction?> _farthest(
       LatLon from, LatLon to, RouteResult base, bool calmFirst, int limitSeconds) async {
-    LatLon viaAt(int i) => _pointAt(base, calmFirst ? _shares[i] : 1 - _shares[i]);
-    // Time grows with the small-road share: bisect to the longest that fits,
-    // with the small-road part estimated from the whole small-road route.
-    var lo = 0, hi = _shares.length;
-    while (lo < hi) {
-      final mid = (lo + hi) ~/ 2;
-      final via = viaAt(mid);
-      final int fast;
+    for (final (i, share) in _shares.indexed) {
+      final via = _pointAt(base, calmFirst ? share : 1 - share);
       try {
-        fast = (await _engine.routes(calmFirst ? via : from, calmFirst ? to : via, _fast, attributes: false))
+        final fast = (await _engine.routes(calmFirst ? via : from, calmFirst ? to : via, _fast, attributes: false))
             .first
             .travelTimeSeconds;
-      } on OfflineUnavailable {
-        return null;
-      }
-      if (fast + base.travelTimeSeconds * _shares[mid] <= limitSeconds) {
-        hi = mid;
-      } else {
-        lo = mid + 1;
-      }
-    }
-    // The estimate may be a little short and some points make the route turn
-    // back: try a few shorter shares.
-    for (var i = lo; i < math.min(lo + 4, _shares.length); i++) {
-      try {
-        final via = viaAt(i);
-        final route = await _build(from, to, via, calmFirst, const []);
-        if (route != null && route.travelTimeSeconds <= limitSeconds) return MixedRoute(route, via, calmFirst);
+        if (fast + base.travelTimeSeconds * share <= limitSeconds) return (via: via, fastSeconds: fast, index: i);
       } on OfflineUnavailable {
         continue;
       }
     }
     return null;
+  }
+
+  Future<MixedRoute?> _longest(
+      LatLon from, LatLon to, RouteResult base, bool calmFirst, int limitSeconds) async {
+    final start = await farthest(from, to, base, calmFirst, limitSeconds);
+    if (start == null) return null;
+    // The estimate may be a little short and some points make the route turn
+    // back: try a few shorter shares.
+    for (var i = start.index; i < math.min(start.index + 4, _shares.length); i++) {
+      try {
+        final via = _pointAt(base, calmFirst ? _shares[i] : 1 - _shares[i]);
+        final route = await _build(from, to, via, calmFirst, const []);
+        if (route != null && route.travelTimeSeconds <= limitSeconds) return MixedRoute(route, via, calmFirst, _calm);
+      } on OfflineUnavailable {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  static const _partShares = [1.0, 0.85, 0.7, 0.55, 0.4];
+
+  /// Mixes keeping some of [part], a small-road route that starts at [from]
+  /// ([calmFirst]) or ends at [to], within [limitSeconds]: the one with the
+  /// highest [value], or null.
+  Future<MixedRoute?> along(LatLon from, LatLon to, RouteResult part, bool calmFirst,
+      {required int limitSeconds, required double Function(RouteResult) value}) async {
+    final total = part.cumulated.last;
+    MixedRoute? best;
+    for (final share in _partShares) {
+      final kept = calmFirst ? sliceRoute(part, 0, total * share) : sliceRoute(part, total * (1 - share), total);
+      if (kept == null) continue;
+      final via = calmFirst ? kept.points.last : kept.points.first;
+      final n = kept.points.length;
+      try {
+        // Go on in the direction of arrival, not back.
+        final fast = (await _engine.routes(calmFirst ? via : from, calmFirst ? to : via, _fast,
+                heading: calmFirst ? bearingDegrees(kept.points[n - 2], via) : heading))
+            .first;
+        if (fast.majorRoadMeters == null) continue; // motorways unknown: it would look pretty
+        final (first, second) = calmFirst ? (kept, fast) : (fast, kept);
+        if (first.travelTimeSeconds + second.travelTimeSeconds > limitSeconds || turnsBack(first, second)) continue;
+        final route = joinRoutes(first, second);
+        if (best == null || value(route) > value(best.route)) best = MixedRoute(route, via, calmFirst, _calm);
+      } on OfflineUnavailable {
+        continue;
+      }
+    }
+    return best;
   }
 
   /// [mix] again with the streets at [jams] left out of its fast part.
@@ -175,5 +221,13 @@ RouteResult joinRoutes(RouteResult a, RouteResult b) {
     ..liveTraffic = false
     ..majorRoadMeters = a.majorRoadMeters == null || b.majorRoadMeters == null
         ? null
-        : a.majorRoadMeters! + b.majorRoadMeters!;
+        : a.majorRoadMeters! + b.majorRoadMeters!
+    ..majorRanges = [
+      ...a.majorRanges,
+      for (final r in b.majorRanges) (r.$1 + offset, r.$2 + offset),
+    ]
+    ..primaryRanges = [
+      ...a.primaryRanges,
+      for (final r in b.primaryRanges) (r.$1 + offset, r.$2 + offset),
+    ];
 }

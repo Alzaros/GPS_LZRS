@@ -13,7 +13,6 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:valhalla_router/valhalla_router.dart';
 
-import 'offline_routing_test.dart' show encodePolyline6;
 
 const needsKey = String.fromEnvironment('TOMTOM_KEY') == '' ? 'needs --dart-define=TOMTOM_KEY=test' : false;
 

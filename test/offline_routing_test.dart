@@ -73,28 +73,6 @@ Map<String, dynamic> trip({required double seconds, required double km, LatLon v
   };
 }
 
-String encodePolyline6(List<LatLon> points) {
-  final out = StringBuffer();
-  var lastLat = 0, lastLon = 0;
-  void write(int v) {
-    var n = v < 0 ? ~(v << 1) : v << 1;
-    while (n >= 0x20) {
-      out.writeCharCode((0x20 | (n & 0x1f)) + 63);
-      n >>= 5;
-    }
-    out.writeCharCode(n + 63);
-  }
-
-  for (final p in points) {
-    final lat = (p.lat * 1e6).round(), lon = (p.lon * 1e6).round();
-    write(lat - lastLat);
-    write(lon - lastLon);
-    lastLat = lat;
-    lastLon = lon;
-  }
-  return out.toString();
-}
-
 String tomtomRoute(int seconds, double lat, {int delay = 0}) => jsonEncode({
       'routes': [
         {
@@ -230,8 +208,10 @@ void main() {
       expect(plan.fastest.travelTimeSeconds, 3000);
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
-      // Shortest-distance reference + 3 fastest + 4 Chill variants.
-      expect(engine.requests.length, 8);
+      // Shortest-distance reference + 3 fastest + 4 Chill variants, then the
+      // search for a prettier way: the dull line is told, nothing better.
+      expect(engine.requests.where((r) => !r.containsKey('linear_cost_factors')).length, 9);
+      expect(engine.requests.last['linear_cost_factors'], isNotEmpty);
     });
 
     test('never more than twice the shortest distance', () async {

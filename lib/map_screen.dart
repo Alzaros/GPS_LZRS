@@ -1794,8 +1794,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 Slider(
                   value: _detourMinutes.toDouble(),
                   min: 0,
-                  max: 30,
-                  divisions: 6,
+                  max: 60,
+                  divisions: 12,
                   label: '+$_detourMinutes min',
                   onChanged: (v) => update(() => _detourMinutes = v.round()),
                   onChangeEnd: (v) => _settings.setDetourMinutes(v.round()),
@@ -2859,6 +2859,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       )),
                       if (o.hasToll && (o.toll?.euros ?? 0) > 0)
                         Opacity(opacity: 0.75, child: Text(_tollText(o), style: const TextStyle(fontSize: 12))),
+                      if (o.scenery?.prettiness case final pretty?)
+                        Opacity(opacity: 0.75, child: Text(
+                          tr('jolie à ${(pretty * 100).round()} %', '${(pretty * 100).round()} % scenic'),
+                          style: const TextStyle(fontSize: 12),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        )),
                       if (motorway >= 5)
                         Opacity(opacity: 0.75, child: Text(
                           '$motorway % ${tr('autoroute', 'motorway')}',
