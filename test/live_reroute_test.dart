@@ -288,7 +288,8 @@ void main() {
       calls++;
       return http.Response('{"incidents": []}', status);
     }));
-    await Future.wait([for (var i = 0; i < 3; i++) jams.around(line(lat: 46.01 + i * 0.001).points)]);
+    final calculation = JamCalculation();
+    await Future.wait([for (var i = 0; i < 3; i++) jams.around(line(lat: 46.01 + i * 0.001).points, calculation: calculation)]);
     expect(calls, 1);
     // Bordeaux-Biarritz is larger than TomTom's box limit: cut in parts.
     calls = 0;
