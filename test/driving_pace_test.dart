@@ -40,7 +40,7 @@ RouteResult trip({int jam = 0}) {
 
 /// Drives [route] with a fix every second (none while standing still, like
 /// the iPhone), [pace] times slower than forecast. The route is refreshed
-/// every minute as in Rapide. [stops]: seconds stopped at a given meter.
+/// every minute as in Normal. [stops]: seconds stopped at a given meter.
 Map<RoadKind, Measured> drive(RouteResult route,
     {double Function(double along)? pace, Map<double, int> stops = const {}, double noise = 0, bool refresh = true}) {
   final recorder = PaceRecorder();

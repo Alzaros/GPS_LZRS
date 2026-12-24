@@ -212,7 +212,7 @@ void main() {
 
     test('the detour is a share of the trip; while driving, what is left of it', () async {
       final e = MapEngine();
-      final fast = (await service(e).plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0)).chosen;
+      final fast = (await service(e).plan(from, to, mode: RouteMode.normal, maxDetourPercent: 0)).chosen;
       expect(chillLimitSeconds(fast, 40), closeTo(fast.travelTimeSeconds * 1.4, 1));
       // More time left than the share of the remaining way: it stays usable.
       final left = (fast.travelTimeSeconds * 1.5).round();
@@ -230,24 +230,34 @@ void main() {
 
     test('Chill allowance already spent: the fastest way', () async {
       final e = MapEngine();
-      final fast = (await service(e).plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0)).chosen;
+      final fast = (await service(e).plan(from, to, mode: RouteMode.normal, maxDetourPercent: 0)).chosen;
       final plan = await service(e).plan(from, to,
           mode: RouteMode.chill, maxDetourPercent: 30, arriveWithinSeconds: fast.travelTimeSeconds);
       expect(plan.chosen.travelTimeSeconds, fast.travelTimeSeconds);
     });
 
-    test('every Normal choice is within 15 % of the fastest', () async {
-      final plan =
-          await service(MapEngine(calmKmh: 90)).plan(from, to, mode: RouteMode.normal, maxDetourPercent: 30, alternatives: true);
-      expect(plan.options.length, greaterThan(1));
-      for (final r in plan.options) {
-        expect(r.travelTimeSeconds, lessThanOrEqualTo(plan.fastest.travelTimeSeconds * 1.15 + 1));
+    test('no toll, no motorway, no ferry: obeyed in both modes', () async {
+      for (final mode in RouteMode.values) {
+        final e = MapEngine();
+        final plan = await service(e).plan(from, to,
+            mode: mode,
+            maxDetourPercent: 30,
+            alternatives: true,
+            avoid: const RouteAvoid(tolls: true, motorways: true, ferries: true));
+        for (final r in plan.options) {
+          expect(r.motorwayMeters, 0, reason: mode.name);
+        }
+        for (final request in e.requests) {
+          final auto = (request['costing_options'] as Map)['auto'] as Map;
+          expect(auto['exclude_tolls'], isTrue, reason: mode.name);
+          expect(auto['exclude_ferries'], isTrue, reason: mode.name);
+        }
       }
     });
 
     test('the car direction is sent to the engine', () async {
       final e = MapEngine();
-      await service(e).plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0, heading: 359.7);
+      await service(e).plan(from, to, mode: RouteMode.normal, maxDetourPercent: 0, heading: 359.7);
       final start = (e.requests.last['locations'] as List).first as Map;
       expect(start['heading'], 0);
       expect(start['heading_tolerance'], 60);
@@ -281,7 +291,7 @@ void main() {
     expect(calls, 1);
   });
 
-  test('incidents: one request for the three modes, and the spent quota is known', () async {
+  test('incidents: one request for both modes, and the spent quota is known', () async {
     var calls = 0;
     var status = 200;
     final jams = TrafficJamsService(MockClient((_) async {

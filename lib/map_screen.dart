@@ -129,19 +129,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   RouteAvoid get _avoid => _avoids[_mode] ?? const RouteAvoid();
 
   static Map<RouteMode, RouteAvoid> _defaultAvoids() => {
-        RouteMode.fast: const RouteAvoid(),
         RouteMode.normal: const RouteAvoid(),
         RouteMode.chill: const RouteAvoid(),
       };
 
-  /// The 3 modes' plans (3 routes each) computed before departure, so the
+  /// Both modes' plans (3 routes each) computed before departure, so the
   /// mode buttons switch instantly.
   Map<RouteMode, RoutePlan> _plans = const {};
   bool _searching = false;
   String? _searchMessage;
   bool _loading = false;
 
-  /// While loading: the chosen mode is ready, the two others are not.
+  /// While loading: the chosen mode is ready, the other is not.
   bool _firstShown = false;
   String? _error;
 
@@ -956,7 +955,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           tollAware: _tollAware,
         );
       } else {
-        // Before departure: 3 routes in each of the 3 modes.
+        // Before departure: 3 routes in each mode.
         final mode = _mode;
         final plans = await _routing.planAll(
           from,
@@ -975,7 +974,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         if (!mounted || request != _routeRequest || _destination != to) return;
         _tellQuota();
         final ready = plans[_mode] ?? plans.values.first;
-        // Another choice picked while the other modes were computed stays.
+        // Another choice picked while the other mode was computed stays.
         final picked = _plan?.chosen;
         final touched = first != null && picked != null && !identical(picked, first!.chosen);
         plan = touched ? ready.choose(picked) : ready;
@@ -1091,7 +1090,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
     _updateDriveCamera(again: true);
     if (Demo.enabled && _plan != null) _demoDriver = DemoDriver(_plan!.chosen);
-    final every = _mode == RouteMode.fast
+    final every = _mode == RouteMode.normal
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
@@ -1421,8 +1420,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       }
       _searchedDelay = current.trafficDelaySeconds;
       if (!identical(_plan, shown)) return;
-      // Rapide's other choices may be the small change its first one is not.
-      final offer = _pickOffer(current, [plan.chosen, if (_mode == RouteMode.fast) ...plan.alternatives]);
+      // Normal's other choices may be the small change its first one is not.
+      final offer = _pickOffer(current, [plan.chosen, if (_mode == RouteMode.normal) ...plan.alternatives]);
       if (offer != null) _offer(RoutePlan(offer, plan.fastest));
     } catch (_) {
       // keep the current route when offline
@@ -1484,7 +1483,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _settings.setRouteMode(mode.name);
     _keepTrip();
     _rerouteTimer?.cancel();
-    final every = _mode == RouteMode.fast
+    final every = _mode == RouteMode.normal
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
@@ -1685,9 +1684,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   String _modeName(RouteMode m) => switch (m) {
-        RouteMode.fast => tr('Rapide', 'Fast'),
-        RouteMode.chill => 'Chill',
         RouteMode.normal => 'Normal',
+        RouteMode.chill => tr('Balade', 'Scenic'),
       };
 
   /// Shown once the driver has moved the map while navigating: follows the
@@ -2058,7 +2056,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(tr('Réglages', 'Settings'), style: Theme.of(ctx).textTheme.titleLarge),
-                Text(tr('Mode Chill (petites routes)', 'Chill mode (small roads)')),
+                Text(tr('Mode Balade (petites routes)', 'Scenic mode (small roads)')),
                 Text(
                   '${tr('Détour max accepté', 'Max detour accepted')} : '
                   '${_detourPercent == 0 ? tr('aucun', 'none') : '+$_detourPercent % ${tr('du trajet le plus rapide', 'of the fastest route')}'}',
@@ -2924,11 +2922,6 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               showSelectedIcon: false,
               segments: [
                 ButtonSegment(
-                  value: RouteMode.fast,
-                  label: Text(_modeName(RouteMode.fast)),
-                  icon: const Icon(Icons.bolt),
-                ),
-                ButtonSegment(
                   value: RouteMode.normal,
                   label: Text(_modeName(RouteMode.normal)),
                   icon: const Icon(Icons.directions_car),
@@ -3011,7 +3004,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   /// "Sans autoroute" / "Mix autoroute" only changes the current mode; tolls and ferries
-  /// change all three. Every mode is then recomputed.
+  /// change both. Every mode is then recomputed.
   void _setAvoid(RouteAvoid a) {
     setState(() {
       _avoids = {
@@ -3025,7 +3018,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   /// Mode buttons before departure: the plan is already there (computed
-  /// with the other two), otherwise it is computed now.
+  /// with the other one), otherwise it is computed now.
   void _switchMode(RouteMode mode) {
     setState(() => _mode = mode);
     _settings.setRouteMode(mode.name);

@@ -21,8 +21,7 @@ class ReportsScreen extends StatefulWidget {
 }
 
 String modeDisplayName(String mode) => switch (mode) {
-  'fast' => tr('Rapide', 'Fast'),
-  'chill' => 'Chill',
+  'chill' => tr('Balade', 'Scenic'),
   _ => 'Normal',
 };
 

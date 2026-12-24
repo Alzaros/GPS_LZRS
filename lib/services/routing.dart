@@ -126,7 +126,7 @@ class RouteResult {
   /// Toll price for a car, null until computed.
   TollCost? toll;
 
-  /// Traffic lights / stop signs on the route (Rapide mode only, if known).
+  /// Traffic lights / stop signs on the route (Normal mode only, if known).
   ControlCount? controls;
 
   /// True when the road choice comes from the on-device engine (Valhalla),
@@ -254,19 +254,19 @@ class RoutePlan {
 
 /// Route mode picked before each trip.
 enum RouteMode {
-  /// Minimal travel time with live traffic, any road; TomTom alternatives are
-  /// compared and the route is recalculated every minute.
-  fast('Rapide'),
-
-  /// Balanced TomTom route (`routeType=eco`: time and fuel), live traffic.
+  /// The base mode: minimal travel time with live traffic, any road; TomTom
+  /// alternatives are compared and the route is recalculated every minute.
   normal('Normal'),
 
-  /// Small roads: least motorway within the accepted detour.
-  chill('Chill');
+  /// Small roads: least motorway within the accepted detour. Shown as
+  /// "Balade"; the code and the saved settings call it chill.
+  chill('Balade');
 
   final String label;
   const RouteMode(this.label);
 
+  /// Unknown names give the base mode, 'fast' too: until December 2026 it was
+  /// a third mode, whose behaviour is now Normal's.
   static RouteMode fromName(String? name) =>
       RouteMode.values.firstWhere((m) => m.name == name, orElse: () => RouteMode.normal);
 }
@@ -274,9 +274,6 @@ enum RouteMode {
 class RoutingService {
   /// A request that hangs (dead zone) must not block rerouting for minutes.
   static const requestTimeout = Duration(seconds: 20);
-
-  /// Normal never takes more than this times Rapide's time (Alban: 15 %).
-  static const normalMaxRatio = 1.15;
 
   /// The same while driving off the route: the driver is waiting.
   static const urgentTimeout = Duration(seconds: 8);
@@ -344,11 +341,10 @@ class RoutingService {
         _jams = jams,
         _tolls = tolls ?? TollSaverService();
 
-  /// The three modes at once, before departure: 3 routes per mode (9 in
-  /// all), so switching mode is instant. [mode] is the one
-  /// shown first: it is computed before the others and given to [onFirst] as
-  /// soon as it is ready. Its first choice may still change in the end (see
-  /// [neverSlowerThan]). Each mode uses its own [avoidFor]
+  /// Both modes at once, before departure: 3 routes per mode, so switching
+  /// mode is instant. [mode] is the one
+  /// shown first: it is computed before the other and given to [onFirst] as
+  /// soon as it is ready. Each mode uses its own [avoidFor]
   /// (Chill: no motorway by default). A mode that fails is left out; if all
   /// fail, the error of [mode] is thrown.
   Future<Map<RouteMode, RoutePlan>> planAll(
@@ -386,12 +382,6 @@ class RoutingService {
         if (m != mode) compute(m),
     ]);
     if (out.isEmpty) throw errors[mode] ?? errors.values.first;
-    final fast = out[RouteMode.fast], normal = out[RouteMode.normal];
-    if (fast != null && normal != null) {
-      out[RouteMode.fast] =
-          neverSlowerThan(fast, normal,
-              sameRules: avoidFor(RouteMode.fast) == avoidFor(RouteMode.normal), tollAware: tollAware);
-    }
     return separateModes(out);
   }
 
@@ -410,7 +400,7 @@ class RoutingService {
   /// While driving, [heading] is the car's direction in degrees, and
   /// [arriveWithinSeconds] what is left of Chill's time allowance.
   ///
-  /// With [tollAware], Rapide weighs toll prices against time (see
+  /// With [tollAware], Normal weighs toll prices against time (see
   /// [driveCost]) and also looks for routes with less or no toll.
   ///
   /// [urgent]: the car has left its route. In a dead zone, our engine's route
@@ -467,43 +457,38 @@ class RoutingService {
   Future<RoutePlan> _planTomTom(
       LatLon from, LatLon to, RouteMode mode, int maxDetourPercent, bool alternatives) async {
     if (mode == RouteMode.normal) {
-      final routes = await _routes(from, to,
-          label: 'Normal', routeType: 'eco', alternatives: alternatives ? 2 : 0);
-      return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
-    }
-    if (mode == RouteMode.fast) {
-      final main = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 3);
+      final main = await _routes(from, to, label: 'Normal', routeType: 'fastest', alternatives: 3);
       final routes = _withinCap([
         ...main,
         if (_tollAware && main.first.hasToll)
-          ...await _tryRoutes(from, to, label: 'Rapide', routeType: 'fastest', extraAvoid: ['tollRoads']),
+          ...await _tryRoutes(from, to, label: 'Normal', routeType: 'fastest', extraAvoid: ['tollRoads']),
       ]);
       final best = await _pickFastest(routes);
       return RoutePlan(best, _quickest(routes), _others(routes, best));
     }
     if (maxDetourPercent <= 0) {
       final routes = await _routes(from, to,
-          label: 'Chill', routeType: 'fastest', alternatives: alternatives ? 2 : 0);
+          label: 'Balade', routeType: 'fastest', alternatives: alternatives ? 2 : 0);
       return RoutePlan(routes.first, routes.first, routes.skip(1).toList());
     }
     // The detour is measured against the real fastest route, motorway
     // included even when it is ticked off.
-    final fastest = await _route(from, to, label: 'Rapide', routeType: 'fastest', allowMotorways: true);
+    final fastest = await _route(from, to, label: 'Normal', routeType: 'fastest', allowMotorways: true);
     final limit = _chillLimit(fastest, maxDetourPercent);
 
     // Chill choices only come from small-road variants: the fastest route
-    // is the reference for the detour slider, not a choice (it is Rapide's).
+    // is the reference for the detour slider, not a choice (it is Normal's).
     final variants = await Future.wait([
-      _tryRoutes(from, to, label: 'Chill', routeType: 'thrilling'),
+      _tryRoutes(from, to, label: 'Balade', routeType: 'thrilling'),
       _tryRoutes(from, to,
-          label: 'Chill', routeType: 'fastest', extraAvoid: ['motorways'], alternatives: alternatives ? 2 : 0),
+          label: 'Balade', routeType: 'fastest', extraAvoid: ['motorways'], alternatives: alternatives ? 2 : 0),
       _tryRoutes(from, to,
-          label: 'Chill', routeType: 'thrilling', extraAvoid: ['motorways']),
+          label: 'Balade', routeType: 'thrilling', extraAvoid: ['motorways']),
     ]);
     final candidates = distinctRoutes([for (final v in variants) ...v]);
     if (candidates.isEmpty) {
       if (!_avoid.motorways) return RoutePlan(fastest, fastest);
-      return RoutePlan(await _route(from, to, label: 'Chill', routeType: 'fastest'), fastest);
+      return RoutePlan(await _route(from, to, label: 'Balade', routeType: 'fastest'), fastest);
     }
     final ordered = chillOrder(_withinCap(candidates), limit);
     // Nothing within the slider: the fastest, unless motorways are ticked off.
@@ -537,9 +522,6 @@ class RoutingService {
     _maxLength = shortest == null ? null : shortest.lengthMeters * 2;
     switch (mode) {
       case RouteMode.normal:
-        return _planNormal(engine, from, to, alternatives, avoid);
-
-      case RouteMode.fast:
         final ownRaws = await _fastestRaws(engine, from, to, avoid, alternates: alternatives ? 2 : 0);
         final ownRaw = ownRaws.first;
         final ownAlternates = await Future.wait(ownRaws.skip(1).take(alternatives ? 3 : 0).map(_withTraffic));
@@ -549,7 +531,7 @@ class RoutingService {
           _withTraffic(ownRaw),
           _avoidingJams(engine, from, to, ownRaw, EngineProfile.fastest.withAvoid(avoid)),
           // TomTom's own live-traffic alternatives compete with ours.
-          _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
+          _routes(from, to, label: 'Normal', routeType: 'fastest', alternatives: 2)
               .then<List<RouteResult>?>((r) => r, onError: (_) => null),
         ]);
         final candidates = [
@@ -600,68 +582,20 @@ class RoutingService {
 
   /// Our fastest routes, quickest first. `use_highways: 1` favours
   /// motorways even when they are slower, and the engine's costs are not
-  /// exactly its times: the neutral and Normal profiles compete too.
+  /// exactly its times: the neutral and balanced profiles compete too.
   Future<List<RouteResult>> _fastestRaws(OfflineRouter engine, LatLon from, LatLon to, RouteAvoid avoid,
       {int alternates = 0}) async {
     final profile = EngineProfile.fastest.withAvoid(avoid);
     final main = await _tryEngineAll(
         engine, from, to, alternates > 0 ? profile.withAlternates(alternates) : profile);
     final others = [
-      for (final p in const [EngineProfile.fastestNeutral, EngineProfile.normal])
+      for (final p in const [EngineProfile.fastestNeutral, EngineProfile.balanced])
         ...await _tryEngineAll(engine, from, to, p.withAvoid(avoid)),
     ];
     final best = [...main.take(1), ...others]
       ..sort((a, b) => a.travelTimeSeconds.compareTo(b.travelTimeSeconds));
     if (best.isEmpty) throw OfflineUnavailable('no route');
     return distinctRoutes([...best, ...main.skip(1)]);
-  }
-
-  /// Normal: fewer toll motorways and kilometres than Rapide, but never more
-  /// than [normalMaxRatio] times its live time.
-  Future<RoutePlan> _planNormal(
-      OfflineRouter engine, LatLon from, LatLon to, bool alternatives, RouteAvoid avoid) async {
-    final fastRaw = (await _fastestRaws(engine, from, to, avoid)).first;
-    final profiles = [EngineProfile.normalFewerTolls.withAvoid(avoid), EngineProfile.normal.withAvoid(avoid)];
-    final legalCap = fastRaw.travelTimeSeconds * normalMaxRatio;
-    var raw = fastRaw;
-    var profile = EngineProfile.fastest.withAvoid(avoid);
-    final spare = <RouteResult>[];
-    for (final p in profiles) {
-      final asked = alternatives && identical(p, profiles.last) ? p.withAlternates(2) : p;
-      for (final (i, r) in (await _tryEngineAll(engine, from, to, asked)).indexed) {
-        if (r.travelTimeSeconds > legalCap) continue;
-        if (i == 0 && identical(raw, fastRaw)) {
-          raw = r;
-          profile = p;
-        } else {
-          spare.add(r);
-        }
-      }
-    }
-    final fastLive = _withTraffic(fastRaw);
-    final fastest = await fastLive;
-    var normal = sameRoute(raw, fastRaw) || identical(raw, fastRaw) ? fastest : await _withTraffic(raw);
-    int cap() => (jamAwareSeconds(fastest) * normalMaxRatio).round();
-    if (!identical(normal, fastest) && fastest.liveTraffic && (!normal.liveTraffic || jamAwareSeconds(normal) > cap())) {
-      normal = fastest;
-      profile = EngineProfile.fastest.withAvoid(avoid);
-    }
-    normal = await _bypassJamsOn(engine, from, to, normal, profile);
-    if (!alternatives) return RoutePlan(normal, fastest);
-
-    // Before departure only: our alternates, a little of small roads within
-    // the same cap, then TomTom's eco routes to fill up to 3 choices.
-    final mixes = avoid.motorways
-        ? const <MixedRoute>[]
-        : await _mixes(engine, from, to, fastRaw, (fastRaw.travelTimeSeconds * (normalMaxRatio - 1)).round(), avoid);
-    final own = await Future.wait(
-        distinctRoutes([raw, fastRaw, ...spare.take(2), for (final m in mixes) m.route]).skip(1).take(4).map(
-            (r) => identical(r, fastRaw) ? fastLive : _withTraffic(r)));
-    final tomtom = await _routes(from, to, label: 'Normal', routeType: 'eco', alternatives: 2)
-        .then<List<RouteResult>>((r) => r, onError: (_) => const <RouteResult>[]);
-    bool ok(RouteResult r) => jamAwareSeconds(r) <= cap();
-    return RoutePlan(normal, fastest,
-        [..._others(own.where(ok).toList(), normal), ..._others(tomtom.where(ok).toList(), normal)]);
   }
 
   /// Chill: small roads within the detour slider, measured against the real
@@ -674,7 +608,7 @@ class RoutingService {
     if (maxDetourPercent <= 0 && !avoid.motorways) {
       final fastest = await _bypassJams(engine, from, to, fastRaw, EngineProfile.fastest.withAvoid(avoid));
       if (!alternatives) return RoutePlan(fastest, fastest);
-      final others = await _routes(from, to, label: 'Rapide', routeType: 'fastest', alternatives: 2)
+      final others = await _routes(from, to, label: 'Normal', routeType: 'fastest', alternatives: 2)
           .then<List<RouteResult>>((r) => r, onError: (_) => const <RouteResult>[]);
       return RoutePlan(fastest, fastest, _others(others, fastest));
     }
@@ -874,8 +808,7 @@ class RoutingService {
     _urgent = _unreachable = false;
     _tollAware = tollAware;
     final profile = switch (mode) {
-      RouteMode.fast => EngineProfile.fastestNeutral.withAvoid(avoid),
-      RouteMode.normal => EngineProfile.normal.withAvoid(avoid),
+      RouteMode.normal => EngineProfile.fastestNeutral.withAvoid(avoid),
       RouteMode.chill => EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
     };
     var best = current;
@@ -1108,7 +1041,7 @@ class RoutingService {
     return _parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>, own.label).first;
   }
 
-  /// Rapide mode: compares alternatives on [driveCost] (live time, jams
+  /// Normal mode: compares alternatives on [driveCost] (live time, jams
   /// counted double, toll price when it matters) plus a small
   /// penalty per traffic light and stop sign, so a route that is 1 min
   /// shorter on paper but crosses many lights loses to a smoother one.
@@ -1335,30 +1268,13 @@ List<RouteResult> chillOrder(List<RouteResult> routes, int limitSeconds) {
   return [...inLimit, ...slower];
 }
 
-/// Rapide is never slower than Normal, except to avoid a jam or, with
-/// [tollAware], a toll not worth its price: when a Normal choice is quicker
-/// than Rapide's and still ahead on [driveCost], Rapide takes it. [sameRules]: both modes avoid the same roads.
-RoutePlan neverSlowerThan(RoutePlan fast, RoutePlan normal, {bool sameRules = true, bool tollAware = false}) {
-  if (!sameRules) return fast;
-  final mine = fast.chosen;
-  int cost(RouteResult r) => driveCost(r, tollAware: tollAware);
-  RouteResult? best;
-  for (final r in normal.options) {
-    if (r.liveTraffic != mine.liveTraffic || r.travelTimeSeconds >= mine.travelTimeSeconds) continue;
-    if (cost(r) > cost(mine)) continue; // mine avoids a jam or a toll
-    if (best == null || cost(r) < cost(best)) best = r;
-  }
-  return best == null ? fast : RoutePlan(best, best, [mine, ...fast.alternatives]);
-}
-
-/// Makes the modes show different routes. Normal is the reference; Rapide
-/// (our engine) is there to find other optimal routes, so its alternatives
-/// that Normal already shows move behind new ones, then the same for Chill.
-/// Each mode keeps its own first choice: similar routes may still appear.
+/// Makes the modes show different routes: Chill's alternatives that Normal
+/// already shows move behind new ones. Each mode keeps its own first choice:
+/// similar routes may still appear.
 Map<RouteMode, RoutePlan> separateModes(Map<RouteMode, RoutePlan> plans) {
   final shown = <RouteResult>[];
   final out = <RouteMode, RoutePlan>{};
-  for (final mode in const [RouteMode.normal, RouteMode.fast, RouteMode.chill]) {
+  for (final mode in RouteMode.values) {
     final p = plans[mode];
     if (p == null) continue;
     final alternatives = distinctRoutes([p.chosen, ...p.alternatives]).skip(1).toList();

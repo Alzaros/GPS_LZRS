@@ -176,12 +176,12 @@ void main() {
     });
   });
 
-  group('Rapide with tolls', () {
+  group('Normal with tolls', () {
     const from = LatLon(46, 0), to = LatLon(46, 1.3); // ~100 km, 12 EUR estimated
     Future<RoutePlan> plan(double freeKmh, bool aware) => RoutingService(
             MockClient((_) async => http.Response('', 503)), null, OfflineRouter(TollEngine(freeKmh: freeKmh)), null,
             TollSaverService(const []))
-        .plan(from, to, mode: RouteMode.fast, maxDetourPercent: 0, alternatives: true, tollAware: aware);
+        .plan(from, to, mode: RouteMode.normal, maxDetourPercent: 0, alternatives: true, tollAware: aware);
 
     test('takes the free road when the toll is not worth it', () async {
       final p = await plan(122, true); // about 6 min for 12 EUR
@@ -200,17 +200,11 @@ void main() {
       const far = LatLon(46, 3.2); // ~247 km, 30 EUR: worth 60 min
       final p = await RoutingService(MockClient((_) async => http.Response('', 503)), null,
               OfflineRouter(TollEngine(freeKmh: 105)), null, TollSaverService(const []))
-          .plan(from, far, mode: RouteMode.fast, maxDetourPercent: 0, alternatives: true, tollAware: true);
+          .plan(from, far, mode: RouteMode.normal, maxDetourPercent: 0, alternatives: true, tollAware: true);
       expect(p.extraSeconds, lessThanOrEqualTo(maxTollLoss(p.fastest.travelTimeSeconds)));
       expect(p.chosen.toll!.euros, greaterThan(1));
     });
 
-    test('a quicker Normal does not replace a cheaper Rapide', () {
-      RoutePlan one(RouteResult r) => RoutePlan(r, r);
-      final cheap = trip(62), quick = trip(60, toll: 4);
-      expect(neverSlowerThan(one(cheap), one(quick), tollAware: true).chosen, same(cheap));
-      expect(neverSlowerThan(one(cheap), one(quick)).chosen, same(quick));
-    });
   });
 
   test('a jam is cut out of the current trip, the rest is unchanged', () async {
@@ -245,12 +239,12 @@ void main() {
     final service = RoutingService(client, null, OfflineRouter(TollEngine()), null, TollSaverService(const []));
     final current = (await service.refresh(line(toLon: 1.3), 0))!;
     expect(current.trafficDelaySeconds, 1500);
-    final r = (await service.localDetour(current, RouteMode.fast, tollAware: true))!;
+    final r = (await service.localDetour(current, RouteMode.normal, tollAware: true))!;
     expect(r.trafficDelaySeconds, 0);
     expect(newRoadMeters(current, r), inExclusiveRange(1000, 20000));
     expect(pickOffer(current, [r], tripSeconds: 3600, tollAware: true), same(r));
     // Nothing to do without a jam.
-    expect(await service.localDetour(r, RouteMode.fast, tollAware: true), isNull);
+    expect(await service.localDetour(r, RouteMode.normal, tollAware: true), isNull);
   }, skip: needsKey);
 
   test('tolls count by default, and the choice is remembered', () async {

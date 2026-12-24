@@ -80,7 +80,7 @@ void main() {
     }
   });
 
-  test('Rapide prefers a smoother alternative over one with many traffic lights', () async {
+  test('Normal prefers a smoother alternative over one with many traffic lights', () async {
     Map<String, dynamic> route(int seconds, double lat) => {
           'summary': {'lengthInMeters': 7000, 'travelTimeInSeconds': seconds, 'trafficDelayInSeconds': 0},
           'legs': [
@@ -102,7 +102,7 @@ void main() {
     });
     final service = RoutingService(client, SignalsService(client));
     final plan = await service.plan(const LatLon(44.84, -0.60), const LatLon(44.84, -0.70),
-        mode: RouteMode.fast, maxDetourPercent: 0);
+        mode: RouteMode.normal, maxDetourPercent: 0);
     expect(plan.chosen.travelTimeSeconds, 1260);
     expect(plan.chosen.controls!.stops, 1);
     expect(plan.chosen.controls!.signals, 0);
