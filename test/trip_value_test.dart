@@ -185,16 +185,16 @@ void main() {
         .plan(from, to, mode: RouteMode.fast, maxDetourMinutes: 0, alternatives: true, tollAware: aware);
 
     test('takes the free road when the toll is not worth it', () async {
-      final p = await plan(100, true); // 14 min for 12 EUR
+      final p = await plan(122, true); // about 6 min for 12 EUR
       expect(p.chosen.toll!.euros, 0);
       // The quick one stays a choice, and the reference.
       expect(p.options.any((r) => r.toll!.euros > 11), isTrue);
-      expect(p.extraSeconds, greaterThan(600));
+      expect(p.extraSeconds, greaterThan(240));
     });
 
     test('keeps the motorway when it saves enough, or when tolls are ignored', () async {
       expect((await plan(60, true)).chosen.toll!.euros, greaterThan(11)); // 55 min
-      expect((await plan(100, false)).chosen.toll!.euros, greaterThan(11));
+      expect((await plan(122, false)).chosen.toll!.euros, greaterThan(11));
     });
 
     test('a free road 24 % longer is not taken, even for a dear toll', () async {

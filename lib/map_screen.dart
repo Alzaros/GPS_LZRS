@@ -11,6 +11,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'config.dart';
 import 'demo.dart';
 import 'demo_roads.dart';
+import 'drive_camera.dart';
 import 'geo.dart';
 import 'i18n.dart';
 import 'map_overlays.dart';
@@ -38,8 +39,12 @@ class MapScreen extends StatefulWidget {
 
 class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   final _jams = TrafficJamsService();
-  late final _routing =
-      RoutingService(null, SignalsService(), Demo.enabled ? null : OfflineRouter(), _jams, _tollSaver);
+  final _engine = Demo.enabled ? null : OfflineRouter();
+  late final _routing = RoutingService(null, SignalsService(), _engine, _jams, _tollSaver);
+
+  /// For a new destination looked up during a trip: a RoutingService handles
+  /// one request at a time, and the trip keeps using its own.
+  late final _nextRouting = RoutingService(null, SignalsService(), _engine, _jams, _tollSaver);
   DemoDriver? _demoDriver;
   Timer? _demoTimer;
   final _geocoding = GeocodingService();
@@ -57,7 +62,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   final Set<int> _tollAlerted = {};
   StreamSubscription<bool>? _wifiSub;
   final _alertSound = AlertSound();
-  double? _autoZoom;
+
+  /// Camera wanted while following the car, and how many more times it may be
+  /// sent: each GPS fix moves the map and can cut a zoom or a tilt short.
+  DriveView? _driveView;
+  int _cameraTries = 0;
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
   final _recentStore = RecentStore();
@@ -86,6 +95,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   // Settings
   RouteMode _mode = RouteMode.normal;
   int _detourMinutes = Config.defaultDetourMinutes;
+  bool _threeD = true;
   bool _trafficLayer = true;
   bool _dangerLayer = true;
   bool _tollAware = true;
@@ -170,6 +180,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   RoutePlan?
   _proposal; // faster route found while driving, waiting for the user
   Timer? _proposalTimer;
+
+  /// Search opened during a trip, then the destination picked in it with its
+  /// route (null while computed). The trip goes on until the driver confirms.
+  bool _tripSearch = false;
+  Place? _nextDestination;
+  RoutePlan? _nextPlan;
+  String? _nextError;
   DateTime? _navStart;
   int _plannedSeconds = 0;
 
@@ -212,6 +229,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final traffic = await _settings.trafficLayer();
     final danger = await _settings.dangerLayer();
     final tollAware = await _settings.tollAware();
+    final threeD = await _settings.map3d();
     final themeMode = await _settings.themeMode();
     final favs = await _favoritesStore.load();
     final recent = await _recentStore.load();
@@ -222,6 +240,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _trafficLayer = traffic;
       _dangerLayer = danger;
       _tollAware = tollAware;
+      _threeD = threeD;
       _themeMode = themeMode;
       _favorites = favs;
       _recent = recent;
@@ -331,7 +350,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       if (_following) {
         _map?.animateCamera(
           CameraUpdate.newCameraPosition(
-            CameraPosition(target: LatLng(pos.lat, pos.lon), zoom: _autoZoom ?? 16, bearing: heading),
+            CameraPosition(
+              target: LatLng(pos.lat, pos.lon),
+              zoom: _driveView?.zoom ?? 16,
+              tilt: _driveView?.tilt ?? 0,
+              bearing: heading,
+            ),
           ),
           duration: const Duration(milliseconds: 900),
         );
@@ -369,7 +393,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     }
     if (_navigating) {
       _updateGuidance();
-      _updateAutoZoom();
+      if (_navigating) _updateDriveCamera();
     }
   }
 
@@ -379,6 +403,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     final map = _map;
     if (map == null) return;
     _styleReady = true;
+    if (_navigating) _updateDriveCamera(again: true); // map rebuilt during a trip
     if (Demo.enabled) {
       // No traffic tiles in the preview (no key, no network): the Bordeaux
       // streets shipped with the page instead.
@@ -480,6 +505,28 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         lineJoin: 'round',
       ),
     );
+    // Jams and danger zones of the route: wide bands under the blue line,
+    // which always stays visible. Where both overlap, purple dashes over the
+    // red band make stripes (elsewhere they are purple on purple).
+    await map.addGeoJsonSource('route-danger', _linesOf(const []));
+    await map.addGeoJsonSource('route-traffic', _linesOf(const []));
+    for (final (source, layer, color, dashes) in [
+      ('route-danger', 'route-danger-layer', MapOverlays.dangerColor, null),
+      ('route-traffic', 'route-traffic-layer', '#E53935', null),
+      ('route-danger', 'route-danger-stripes', MapOverlays.dangerColor, MapOverlays.stripes),
+    ]) {
+      await map.addLineLayer(
+        source,
+        layer,
+        LineLayerProperties(
+          lineColor: color,
+          lineWidth: 22,
+          lineCap: dashes == null ? 'round' : 'butt',
+          lineJoin: 'round',
+          lineDasharray: dashes,
+        ),
+      );
+    }
     // The route itself: 'route' right in front of the car, 'route-far' beyond
     // (see [RouteLineCut]). Both casings go under both lines, so the joint
     // does not show.
@@ -494,31 +541,6 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         );
       }
     }
-    // Slowed-down stretches of the route, drawn over it in red.
-    await map.addGeoJsonSource('route-traffic', _linesOf(const []));
-    await map.addLineLayer(
-      'route-traffic',
-      'route-traffic-layer',
-      const LineLayerProperties(
-        lineColor: '#E53935',
-        lineWidth: 6,
-        lineCap: 'round',
-        lineJoin: 'round',
-      ),
-    );
-    // Danger zones of the route, in purple (the jams stay red above).
-    await map.addGeoJsonSource('route-danger', _linesOf(const []));
-    await map.addLineLayer(
-      'route-danger',
-      'route-danger-layer',
-      const LineLayerProperties(
-        lineColor: '#8E24AA',
-        lineWidth: 14, // wider than the jam above it, so both stay visible
-        lineCap: 'round',
-        lineJoin: 'round',
-      ),
-      belowLayerId: 'route-traffic-layer',
-    );
     if (Demo.enabled) {
       await map.addGeoJsonSource('demo-car', {'type': 'FeatureCollection', 'features': []});
       await map.addCircleLayer(
@@ -625,7 +647,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       final others = plan == null || _navigating
           ? const <RouteResult>[]
           : plan.options.where((o) => !identical(o, r)).toList();
-      await _optional(() => map.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible));
+      await _optional(() => MapOverlays.setDangerVisible(map, _dangerLinesVisible));
       await map.setGeoJsonSource('route-alt', _linesGeoJson(others));
     }
     if (r == null || r.points.length < 2) {
@@ -659,12 +681,16 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       final ahead = stretchesAhead(stretches, from);
       if (before != null && listEquals(ahead, stretchesAhead(stretches, before.from))) continue;
       await map.setGeoJsonSource(
-          id, _linesOf([for (final (start, end) in ahead) sliceLine(r.points, r.cumulated, start, end)]));
+          id,
+          // Drawn from the far end: dashes start there, so the stripes do not
+          // slide as the car eats the near end.
+          _linesOf([for (final (start, end) in ahead) sliceLine(r.points, r.cumulated, start, end).reversed.toList()]));
     }
     _drawnCut = cut;
   }
 
   Future<void> _fitRoute(RouteResult r) async {
+    final height = MediaQuery.of(context).size.height;
     var minLat = 90.0, maxLat = -90.0, minLon = 180.0, maxLon = -180.0;
     for (final p in r.points) {
       if (p.lat < minLat) minLat = p.lat;
@@ -680,8 +706,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         ),
         left: 40,
         right: 40,
-        top: 160,
-        bottom: 300,
+        // Phone on its side: 460 points of margins would not fit.
+        top: math.min(160, height * 0.2),
+        bottom: math.min(300, height * 0.4),
       ),
     );
   }
@@ -733,6 +760,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _selectDestination(Place place) async {
+    if (_navigating) return _previewNext(place);
     FocusScope.of(context).unfocus();
     setState(() {
       _tollSaverOn = false;
@@ -747,6 +775,115 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _searchCtrl.text = place.name;
     });
     await _computeRoute(fit: true);
+  }
+
+  // ------------------------------------------------- Search during a trip
+
+  void _openTripSearch() {
+    setState(() {
+      _tripSearch = true;
+      _results = [];
+      _searchMessage = null;
+      _searchCtrl.clear();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _searchFocus.requestFocus());
+  }
+
+  void _closeTripSearch() {
+    _debounce?.cancel();
+    _searchFocus.unfocus();
+    setState(() {
+      _tripSearch = false;
+      _results = [];
+      _searchMessage = null;
+      _searchCtrl.text = _destination?.name ?? '';
+    });
+  }
+
+  /// Computes the way to [place] and offers it. Same mode and ticks (no
+  /// tolls...) as the trip under way.
+  Future<void> _previewNext(Place place) async {
+    _closeTripSearch();
+    setState(() {
+      _nextDestination = place;
+      _nextPlan = null;
+      _nextError = null;
+    });
+    final from = _position;
+    try {
+      if (from == null) throw RoutingException(tr('Position GPS pas encore disponible.', 'GPS position not available yet.'));
+      final plan = await _nextRouting.plan(
+        from,
+        place.position,
+        mode: _mode,
+        maxDetourMinutes: _detourMinutes,
+        avoid: _avoid,
+        heading: _heading,
+        tollAware: _tollAware,
+      );
+      if (mounted && identical(_nextDestination, place)) setState(() => _nextPlan = plan);
+    } catch (e) {
+      if (mounted && identical(_nextDestination, place)) setState(() => _nextError = e.toString());
+    }
+  }
+
+  void _dropNext() => setState(() {
+        _nextDestination = null;
+        _nextPlan = null;
+        _nextError = null;
+      });
+
+  /// Leaves for the new destination: a new trip starts from here.
+  Future<void> _acceptNext() async {
+    final place = _nextDestination, plan = _nextPlan;
+    if (place == null || plan == null) return;
+    _dropNext();
+    _proposalTimer?.cancel();
+    setState(() {
+      _proposal = null;
+      _tollSaverOn = false;
+      _tollDismissed = false;
+      _destination = place;
+      _searchCtrl.text = place.name;
+      _beginTrip(plan);
+    });
+    await _applyPlan(plan);
+    _computeTollPlan();
+  }
+
+  Widget _buildNext(Place place) {
+    final r = _nextPlan?.chosen;
+    return _sheet(
+      Row(
+        children: [
+          if (r == null && _nextError == null)
+            const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+          else
+            Icon(r == null ? Icons.error_outline : Icons.place),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(place.name,
+                    maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text(
+                  _nextError ??
+                      (r == null
+                          ? tr('Calcul du trajet…', 'Calculating route…')
+                          : '${formatDuration(r.travelTimeSeconds)} · ${formatDistance(r.lengthMeters)}'
+                              '${r.hasToll ? ' · ${tr('péage', 'toll')} ${_tollText(r)}'.trimRight() : ''}'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          TextButton(onPressed: _dropNext, child: Text(tr('Annuler', 'Cancel'))),
+          if (r != null) FilledButton(onPressed: _acceptNext, child: Text(tr('Y aller', 'Go'))),
+        ],
+      ),
+    );
   }
 
   Future<void> _computeRoute({bool fit = false}) async {
@@ -823,6 +960,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           : [?carried];
       _zonesReady = sameZones;
     });
+    // Preview: the simulated car takes the new route.
+    if (Demo.enabled && _navigating && !keepAlerts) _demoDriver = DemoDriver(next);
     if (carried != null) _markAlerted(_alertedZones, next.cumulated.last - carried.endMeters);
     // Recompute the toll split when the route changes before departure; while
     // driving, keep the original suggestion (exiting makes the app reroute).
@@ -881,27 +1020,32 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _plans = const {}; // rerouting while driving makes them stale
       _navigating = true;
       _following = true;
-      _offRouteCount = 0;
-      _navStart = DateTime.now();
-      _plannedSeconds = _plan?.chosen.travelTimeSeconds ?? 0;
-      _searchedAt = DateTime.now();
-      _searchedDelay = _plan?.chosen.trafficDelaySeconds ?? 0;
-      _offersMutedUntil = null;
-      _latestArrival = _chillDeadline(_plan);
-      _quotaTold = false;
+      _beginTrip(_plan);
     });
     _listenPosition(); // keeps the GPS on with the screen locked
     _drawRoute();
     WakelockPlus.enable().catchError((_) {}); // refused on some browsers // keep the screen on while driving
     // Map turns with the direction of travel (course from GPS), heading-up.
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
-    _autoZoom = null;
+    _updateDriveCamera(again: true);
     if (Demo.enabled && _plan != null) _demoDriver = DemoDriver(_plan!.chosen);
     final every = _mode == RouteMode.fast
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
     _updateGuidance();
+  }
+
+  /// What a trip remembers from its departure.
+  void _beginTrip(RoutePlan? plan) {
+    _offRouteCount = 0;
+    _navStart = DateTime.now();
+    _plannedSeconds = plan?.chosen.travelTimeSeconds ?? 0;
+    _searchedAt = DateTime.now();
+    _searchedDelay = plan?.chosen.trafficDelaySeconds ?? 0;
+    _offersMutedUntil = null;
+    _latestArrival = _chillDeadline(plan);
+    _quotaTold = false;
   }
 
   /// Chill's time allowance for the whole trip, so that every reroute does
@@ -917,7 +1061,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _rerouteTimer?.cancel();
     WakelockPlus.disable().catchError((_) {});
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.none);
+    if (_tripSearch) _closeTripSearch();
+    _flattenMap();
     setState(() {
+      _nextDestination = null;
+      _nextPlan = null;
+      _nextError = null;
       _navigating = false;
       _guidance = null;
       _guidedRoute = null;
@@ -1008,7 +1157,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         if (live == null) return; // no network: keep the route and its times
         current = live;
         await _applyPlan(RoutePlan(live, before.fastest), keepAlerts: true);
-        if (!mounted || !_navigating || !_shouldSearch(live)) return;
+        if (!mounted || !_navigating || _destination != to || !_shouldSearch(live)) return;
       }
       final shown = _plan;
       if (!force && current != null) {
@@ -1037,7 +1186,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             : null,
         tollAware: _tollAware,
       );
-      if (!mounted || !_navigating) return;
+      if (!mounted || !_navigating || _destination != to) return;
       _searchedAt = DateTime.now();
       _tellQuota();
       if (force || current == null) {
@@ -1208,20 +1357,55 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     HapticFeedback.heavyImpact();
   }
 
-  /// Zooms out at speed (motorway) and in at low speed (town), like Waze.
-  void _updateAutoZoom() {
-    if (!_following) return; // the driver is looking around the map
-    final kmh = _speedKmh ?? 0;
-    final zoom = kmh > 100
-        ? 13.0
-        : kmh > 70
-            ? 14.0
-            : kmh > 40
-                ? 15.0
-                : 16.0;
-    if (zoom == _autoZoom) return;
-    _autoZoom = zoom;
-    _map?.animateCamera(CameraUpdate.zoomTo(zoom), duration: const Duration(milliseconds: 800));
+  /// Points of the screen hidden by the banner and by the trip card.
+  static const _bannerHeight = 100.0, _tripCardHeight = 110.0;
+
+  /// Frames the road ahead of the car: zooms out at speed (motorway) and in
+  /// at low speed (town), flat or tilted (setting). [again] sends it even if
+  /// nothing changed, after something else moved the map.
+  void _updateDriveCamera({bool again = false}) {
+    final map = _map, pos = _position;
+    if (!_following || map == null || pos == null) return; // or the driver is looking around the map
+    final screen = MediaQuery.of(context);
+    final view = DriveCamera.view(
+      threeD: _threeD,
+      kmh: _speedKmh ?? 0,
+      size: screen.size,
+      top: screen.padding.top + _bannerHeight,
+      bottom: screen.padding.bottom + _tripCardHeight,
+      latitude: pos.lat,
+    );
+    if (again || view != _driveView) {
+      if (again || view.topInset != _driveView?.topInset) {
+        map.updateContentInsets(EdgeInsets.only(top: view.topInset));
+      }
+      _driveView = view;
+      _cameraTries = 4;
+    }
+    if (Demo.enabled || _cameraTries == 0) return; // the preview moves its own camera
+    final now = map.cameraPosition;
+    if (!again && now != null && (now.zoom - view.zoom).abs() < 0.1 && (now.tilt - view.tilt).abs() < 1) {
+      _cameraTries = 0; // reached: a pinch by the driver is kept from now on
+      return;
+    }
+    _cameraTries--;
+    map.animateCamera(
+      CameraUpdate.newCameraPosition(CameraPosition(
+        target: LatLng(pos.lat, pos.lon),
+        zoom: view.zoom,
+        tilt: view.tilt,
+        bearing: _heading ?? _bearing,
+      )),
+      duration: const Duration(milliseconds: 800),
+    );
+  }
+
+  /// End of the trip: back to a flat map, centred on the whole screen.
+  Future<void> _flattenMap() async {
+    _driveView = null;
+    _cameraTries = 0;
+    await _map?.updateContentInsets(EdgeInsets.zero);
+    await _map?.animateCamera(CameraUpdate.tiltTo(0));
   }
 
   String _modeName(RouteMode m) => switch (m) {
@@ -1277,11 +1461,24 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Small button above the trip card: search without leaving the trip.
+  Widget _buildTripSearchButton() {
+    return Positioned(
+      right: 16,
+      bottom: MediaQuery.of(context).padding.bottom + 130,
+      child: FloatingActionButton.small(
+        heroTag: 'trip-search',
+        tooltip: tr('Rechercher', 'Search'),
+        onPressed: _openTripSearch,
+        child: const Icon(Icons.search),
+      ),
+    );
+  }
+
   void _recenter() {
     setState(() => _following = true);
     _map?.updateMyLocationTrackingMode(MyLocationTrackingMode.trackingGps);
-    _autoZoom = null;
-    _updateAutoZoom();
+    _updateDriveCamera(again: true);
   }
 
   // ---------------------------------------------------------------- Favourites
@@ -1631,6 +1828,21 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   },
                 ),
                 const SizedBox(height: 12),
+                Text(tr('Vue pendant le trajet', 'View during a trip')),
+                const SizedBox(height: 8),
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(value: false, label: Text('2D'), icon: Icon(Icons.map_outlined)),
+                    ButtonSegment(value: true, label: Text('3D'), icon: Icon(Icons.view_in_ar)),
+                  ],
+                  selected: {_threeD},
+                  onSelectionChanged: (v) {
+                    update(() => _threeD = v.first);
+                    _settings.setMap3d(v.first);
+                    if (_navigating) _updateDriveCamera();
+                  },
+                ),
+                const SizedBox(height: 12),
                 Text(tr('Langue', 'Language')),
                 const SizedBox(height: 8),
                 SegmentedButton<String>(
@@ -1666,9 +1878,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   onChanged: (v) {
                     update(() => _dangerLayer = v);
                     _settings.setDangerLayer(v);
-                    if (_styleReady) {
-                      _map?.setLayerVisibility(MapOverlays.dangerLayer, _dangerLinesVisible);
-                    }
+                    final map = _map;
+                    if (_styleReady && map != null) MapOverlays.setDangerVisible(map, _dangerLinesVisible);
                   },
                 ),
                 SwitchListTile(
@@ -1732,7 +1943,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 target: _position == null
                     ? LatLng(Config.defaultPosition.lat, Config.defaultPosition.lon)
                     : LatLng(_position!.lat, _position!.lon),
-                zoom: _navigating ? (_autoZoom ?? 16) : (_position == null ? 8 : 13),
+                zoom: _navigating ? (_driveView?.zoom ?? 16) : (_position == null ? 8 : 13),
+                tilt: _navigating ? (_driveView?.tilt ?? 0) : 0,
               ),
               // Compass below the search bar / guidance banner, not under it.
               // Our own compass (below), same on iPhone and in the web preview.
@@ -1763,17 +1975,23 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            _buildCompass(),
+            if (!_tripSearch) _buildCompass(),
+            // Under the search results, which may reach it with the phone on its side.
+            if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
             SafeArea(
-              child: _navigating ? _buildNavigationTop() : _buildSearchTop(),
+              child: !_navigating
+                  ? _buildSearchTop()
+                  : _tripSearch
+                      ? _buildTripSearch()
+                      : _buildNavigationTop(),
             ),
-            if (_alertText != null) _buildAlert(),
+            if (_alertText != null && !_tripSearch) _buildAlert(),
             // Kept for the whole zone, under the red alert when both show.
-            if (_navigating && _zoneText != null)
+            if (_navigating && _zoneText != null && !_tripSearch)
               Positioned(
                 top: MediaQuery.of(context).padding.top + (_alertText == null ? 130 : 196),
                 left: 24,
-                right: 64, // leaves the compass visible
+                right: _bannerRight,
                 child: Material(
                   color: const Color(dangerZoneColor),
                   borderRadius: BorderRadius.circular(12),
@@ -1798,8 +2016,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            if (_navigating || (_speedKmh ?? 0) > 5) _buildSpeed(),
             if (_navigating && !_following) _buildRecenterButton(),
+            if (_navigating && !_tripSearch) _buildTripSearchButton(),
             if (_offlineStatus != null)
               Positioned(
                 left: 24,
@@ -1822,7 +2040,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (_navigating && _proposal != null)
+                    if (_nextDestination case final next?)
+                      _buildNext(next)
+                    else if (_navigating && _proposal != null)
                       _buildProposal(_proposal!),
                     _buildBottom(),
                   ],
@@ -1847,8 +2067,16 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             borderRadius: BorderRadius.circular(28),
             child: Row(
               children: [
-                const SizedBox(width: 16),
-                const Icon(Icons.search),
+                if (_tripSearch)
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back),
+                    tooltip: tr('Retour au trajet', 'Back to the trip'),
+                    onPressed: _closeTripSearch,
+                  )
+                else ...[
+                  const SizedBox(width: 16),
+                  const Icon(Icons.search),
+                ],
                 Expanded(
                   child: TextField(
                     controller: _searchCtrl,
@@ -1875,7 +2103,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
                   ),
-                if (_destination != null || _searchCtrl.text.isNotEmpty)
+                if (!_tripSearch && (_destination != null || _searchCtrl.text.isNotEmpty))
                   IconButton(
                     icon: const Icon(Icons.close),
                     onPressed: _clearRoute,
@@ -1938,12 +2166,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
               ),
               ),
             )
-          else if (_destination == null &&
+          else if ((_destination == null || _tripSearch) &&
               _searchFocus.hasFocus &&
               _searchCtrl.text.trim().length < 3 &&
               _recent.isNotEmpty)
             _buildRecent()
-          else if (_destination == null)
+          else if (_destination == null || _tripSearch)
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Wrap(
@@ -2028,6 +2256,45 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     if (mounted) setState(() => _recent = list);
   }
 
+  /// Search during a trip: the next turn stays in sight, on one line that
+  /// also carries the alerts. It never changes height: results must not move
+  /// under the finger when an alert comes up.
+  Widget _buildTripSearch() {
+    final g = _guidance;
+    final color = _alertText != null
+        ? const Color(0xFFE53935)
+        : Color(_zoneText != null ? dangerZoneColor : 0xFF1E88E5);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Material(
+            color: color,
+            borderRadius: BorderRadius.circular(12),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(children: [
+                Icon(maneuverIcon(g?.next?.maneuver), color: Colors.white),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${g == null ? '…' : formatDistance(math.max(0, g.distanceToNext))} · '
+                    '${_alertText ?? _zoneText ?? g?.next?.message ?? ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        ),
+        _buildSearchTop(),
+      ],
+    );
+  }
+
   Widget _buildNavigationTop() {
     final g = _guidance;
     // Compact banner at the top, like Waze: it must never grow with the screen.
@@ -2089,11 +2356,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Right margin of the alert banners: leaves the compass visible and, with
+  /// the phone on its side, the road in the middle too.
+  double get _bannerRight {
+    final screen = MediaQuery.of(context).size;
+    return screen.width > screen.height ? math.max(64, screen.width / 2 + 60) : 64;
+  }
+
   Widget _buildAlert() {
     return Positioned(
       top: MediaQuery.of(context).padding.top + 130,
       left: 24,
-      right: 24,
+      right: _bannerRight,
       child: Material(
         color: const Color(0xFFE53935),
         borderRadius: BorderRadius.circular(12),

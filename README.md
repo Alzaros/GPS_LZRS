@@ -18,7 +18,9 @@ Personal iPhone GPS app, outside the Google ecosystem: prefers small roads, show
   - Travel times always use legal speeds. Unpaved roads are always avoided.
 - **Guidance**: Waze-style top banner (arrow + distance), no voice. Leaving the route recalculates at once, in the direction the car is driving.
 - **Sound alerts**: jams, road works, closures reported on the route. The beep mixes with music (ducks it briefly) and keeps working with the screen locked or another app in front (background location + audio).
-- **Driving view**: map turns with the direction of travel and zooms out at speed (13 above 100 km/h) and in at low speed (16 under 40 km/h).
+- **Driving view**: map turns with the direction of travel and zooms out at speed and in at low speed. 2D or 3D in settings (3D by default): the 3D view is tilted, keeps the car low on the screen and frames at least 400 m of road ahead in town, up to 3 km on motorways (`lib/drive_camera.dart`).
+- **Route line**: always drawn above the danger zones (purple) and jams (red), which show as wide bands under it; red and purple stripes where both overlap.
+- **Search during a trip**: a small button opens the search; the trip goes on until the new destination is confirmed with "Y aller".
 - **Map without a trip**: jams and closed roads (black line with crosses) from TomTom, and danger zones as purple lines along the road, of the legal length, with the camera at a random place inside (`assets/danger_lines.json`, made by `tool/danger/build_danger_lines.py`; run it again when the official list changes). Jams are drawn on top of the zones. With a route on screen only the zones of the route show. Both can be switched off in settings; a message says so when TomTom refuses the tiles. Tiles count in TomTom's 200,000 free raster and 200,000 free vector tiles a month.
 - **Favourites**: a built-in "Maison" (home) shortcut plus your own; star a destination to save it, long-press a chip to delete it.
 - **Speed**: current speed and the legal speed limit of the road (TomTom `speedLimit` sections), bottom-left.
