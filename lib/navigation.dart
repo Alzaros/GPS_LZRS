@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import 'geo.dart';
@@ -20,8 +22,10 @@ class GuidanceState {
   });
 
   /// [lastAlong]: where the car was on this same route at the previous fix.
-  static GuidanceState compute(LatLon position, RouteResult route, {double? lastAlong}) {
-    final proj = _locate(position, route, lastAlong);
+  /// [until]: the next stop, in meters. The way beyond it does not count yet:
+  /// crossing it must not skip the stop.
+  static GuidanceState compute(LatLon position, RouteResult route, {double? lastAlong, double until = double.infinity}) {
+    final proj = _locate(position, route, lastAlong, until);
     final total = route.cumulated.isEmpty ? 0.0 : route.cumulated.last;
     Maneuver? next;
     var nextAt = total;
@@ -57,11 +61,13 @@ class GuidanceState {
 /// place (loop, way back on the same road), the passage that follows
 /// [lastAlong] wins, unless another part is clearly closer (GPS lost in a
 /// tunnel, shortcut).
-Projection _locate(LatLon position, RouteResult route, double? lastAlong) {
-  final nearest = projectOnPolyline(position, route.points, cumulated: route.cumulated);
+Projection _locate(LatLon position, RouteResult route, double? lastAlong, double until) {
+  // Without the segment that starts at the stop itself.
+  final end = until - 0.01;
+  final nearest = projectOnPolyline(position, route.points, cumulated: route.cumulated, to: end);
   if (lastAlong == null) return nearest;
   final next = projectOnPolyline(position, route.points,
-      cumulated: route.cumulated, from: lastAlong - 100, to: lastAlong + 300);
+      cumulated: route.cumulated, from: lastAlong - 100, to: math.min(lastAlong + 300, end));
   return next.distanceToLine <= nearest.distanceToLine + 20 ? next : nearest;
 }
 
@@ -94,6 +100,8 @@ IconData maneuverIcon(String? maneuver) {
     case 'ROUNDABOUT_RIGHT':
     case 'ROUNDABOUT_CROSS':
       return Icons.roundabout_right;
+    case 'WAYPOINT':
+      return Icons.location_on;
     case 'ARRIVE':
     case 'ARRIVE_LEFT':
     case 'ARRIVE_RIGHT':

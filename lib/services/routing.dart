@@ -9,6 +9,7 @@ import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
 import 'driving_pace.dart';
+import 'geocoding.dart';
 import 'jam_costs.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
@@ -17,6 +18,7 @@ import 'scenic.dart';
 import 'signals.dart';
 import 'tolls.dart';
 import 'traffic_jams.dart';
+import 'trip_legs.dart';
 import 'trip_value.dart';
 
 export 'trip_value.dart';
@@ -154,6 +156,17 @@ class RouteResult {
   Scenery? scenery;
   String? trafficIssue;
 
+  /// A trip with stops (see [joinTrip]): its route from one stop to the next,
+  /// the [stops] between them and where they are, in meters from the start.
+  /// All empty without stops.
+  List<RouteResult> legs = const [];
+  List<Place> stops = const [];
+  List<double> stopMeters = const [];
+
+  /// Where the first of the last [left] stops is, or null.
+  double? nextStopMeters(int left) =>
+      left <= 0 || left > stopMeters.length ? null : stopMeters[stopMeters.length - left];
+
   RouteResult({
     required this.label,
     required this.points,
@@ -206,9 +219,15 @@ class RouteResult {
     travelTimeSeconds = profile.between(0, cumulated.last, pace).round();
   }
 
-  /// Driving time left from [along] meters.
-  int secondsLeft(double along) =>
-      cumulated.isEmpty ? 0 : profile.between(along, cumulated.last, _pace).round();
+  /// For a route made of [parts] whose times are already corrected.
+  void keepPaceOf(List<RouteResult> parts) {
+    _pace = parts.map((p) => p._pace).nonNulls.firstOrNull;
+    travelTimeSeconds = parts.fold(0, (s, p) => s + p.travelTimeSeconds);
+  }
+
+  /// Driving time left from [along] meters, up to [to] meters or the end.
+  int secondsLeft(double along, {double? to}) =>
+      cumulated.isEmpty ? 0 : profile.between(along, to ?? cumulated.last, _pace).round();
 
   double get motorwayShare => lengthMeters == 0 ? 0 : motorwayMeters / lengthMeters;
 
@@ -352,7 +371,7 @@ class RoutingService {
   /// shown first: it is computed before the other and given to [onFirst] as
   /// soon as it is ready. Each mode uses its own [avoidFor]
   /// (Chill: no motorway by default). A mode that fails is left out; if all
-  /// fail, the error of [mode] is thrown.
+  /// fail, the error of [mode] is thrown. The trip goes through [stops].
   Future<Map<RouteMode, RoutePlan>> planAll(
     LatLon from,
     LatLon to, {
@@ -360,6 +379,7 @@ class RoutingService {
     required int maxDetourPercent,
     required RouteAvoid Function(RouteMode) avoidFor,
     bool tollAware = false,
+    List<Place> stops = const [],
     void Function(RoutePlan)? onFirst,
   }) async {
     final errors = <RouteMode, Object>{};
@@ -369,9 +389,9 @@ class RoutingService {
       try {
         // A separate service per mode: plan() keeps per-request state.
         out[m] = await (RoutingService(_client, _signals, _offline, _jams, _tolls)
-              .._scenicTime = Duration(milliseconds: mode == RouteMode.chill ? 4000 : 2000)
+              .._scenicTime = Duration(milliseconds: (mode == RouteMode.chill ? 4000 : 2000) ~/ (stops.length + 1))
               .._sharedJams = calculation)
-            .plan(from, to,
+            .planTrip(from, stops, to,
                 mode: m,
                 maxDetourPercent: maxDetourPercent,
                 alternatives: true,
@@ -391,6 +411,72 @@ class RoutingService {
     ]);
     if (out.isEmpty) throw errors[mode] ?? errors.values.first;
     return separateModes(out);
+  }
+
+  /// [plan] for a trip going through [stops], in this order: each leg is
+  /// planned like a trip of its own, so every rule (Chill's detour, tolls,
+  /// distance) holds between two stops, then the legs are joined.
+  ///
+  /// While driving, [current] is the route under way, whose last stops are
+  /// [stops]. Chill's time allowance is for the whole trip: a leg may use what
+  /// the others leave. With [keepNextLegs], only the way to the next stop is
+  /// planned again: the car has left its road, the rest has not changed.
+  Future<RoutePlan> planTrip(
+    LatLon from,
+    List<Place> stops,
+    LatLon to, {
+    required RouteMode mode,
+    required int maxDetourPercent,
+    bool alternatives = false,
+    RouteAvoid avoid = const RouteAvoid(),
+    double? heading,
+    int? arriveWithinSeconds,
+    bool tollAware = false,
+    bool urgent = false,
+    RouteResult? current,
+    bool keepNextLegs = false,
+  }) async {
+    final ends = [for (final s in stops) s.position, to];
+    final under = current == null || current.legs.length < ends.length
+        ? null
+        : current.legs.sublist(current.legs.length - ends.length);
+    final plans = <RoutePlan>[];
+    final shared = _sharedJams;
+    _sharedJams ??= JamCalculation(); // the same jams for all legs
+    try {
+      for (final (i, end) in ends.indexed) {
+        if (i > 0 && keepNextLegs && under != null) {
+          plans.add(RoutePlan(under[i], under[i]));
+          continue;
+        }
+        // What the other legs take: those just planned, then those to come.
+        int? within = arriveWithinSeconds;
+        if (within != null && stops.isNotEmpty) {
+          within = under == null
+              ? null
+              : math.max(
+                  0,
+                  [for (final p in plans) p.chosen, ...under.skip(i + 1)]
+                      .fold<int>(within, (left, r) => left - jamAwareSeconds(r)));
+        }
+        plans.add(await plan(
+          i == 0 ? from : ends[i - 1],
+          end,
+          mode: mode,
+          maxDetourPercent: maxDetourPercent,
+          alternatives: alternatives,
+          avoid: avoid,
+          // The car may leave a stop either way.
+          heading: i == 0 ? heading : null,
+          arriveWithinSeconds: within,
+          tollAware: tollAware,
+          urgent: urgent,
+        ));
+      }
+    } finally {
+      _sharedJams = shared;
+    }
+    return joinPlans(plans, stops);
   }
 
   /// Plans a route.
@@ -793,8 +879,19 @@ class RoutingService {
 
   /// What is left of [route] from [along] meters, with live traffic: same
   /// roads, fresh time and jams. Null when TomTom cannot tell (no network).
-  Future<RouteResult?> refresh(RouteResult route, double along) async {
+  /// [stopsLeft]: how many of its stops have not been reached yet.
+  Future<RouteResult?> refresh(RouteResult route, double along, {int stopsLeft = 0}) async {
     if (Demo.enabled) return null;
+    if (route.legs.isNotEmpty) {
+      final first = route.stops.length - stopsLeft;
+      final start = first == 0 ? 0.0 : route.stopMeters[first - 1];
+      final legs = await Future.wait([
+        for (final (i, leg) in route.legs.indexed)
+          if (i >= first) refresh(leg, i == first ? math.max(0, along - start) : 0),
+      ]);
+      if (legs.contains(null)) return null;
+      return joinTrip(legs.nonNulls.toList(), route.stops.sublist(first));
+    }
     _urgent = _unreachable = false;
     final own = route.ownEngine;
     final rest = remainingRoute(route, along);
@@ -810,8 +907,16 @@ class RoutingService {
   /// route, so two close jams can end up with one detour.
   ///
   /// Null when nothing is better, without our engine or outside its region.
+  ///
+  /// With stops, each leg is looked at by itself: no detour misses a stop.
   Future<RouteResult?> localDetour(RouteResult current, RouteMode mode,
       {RouteAvoid avoid = const RouteAvoid(), bool tollAware = false}) async {
+    if (current.legs.isNotEmpty) {
+      final legs = [
+        for (final leg in current.legs) await localDetour(leg, mode, avoid: avoid, tollAware: tollAware) ?? leg,
+      ];
+      return listEquals(legs, current.legs) ? null : joinTrip(legs, current.stops);
+    }
     final engine = _offline;
     if (Demo.enabled || engine == null || !current.liveTraffic || !await engine.isAvailable()) return null;
     _urgent = _unreachable = false;

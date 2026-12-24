@@ -199,7 +199,17 @@ class TollSaverService {
   }
 
   /// Best split for [route], or null when none saves at least [minSaving].
-  Future<TollPlan?> planFor(RouteResult route) async => bestPlan(await _load(), route);
+  /// With stops, the best one between two of them: the motorway is left there
+  /// anyway, so a fare across a stop does not exist.
+  Future<TollPlan?> planFor(RouteResult route) async {
+    final networks = await _load();
+    TollPlan? best;
+    for (final leg in route.legs.isEmpty ? [route] : route.legs) {
+      final plan = bestPlan(networks, leg);
+      if (plan != null && (best == null || plan.saving > best.saving)) best = plan;
+    }
+    return best;
+  }
 
   static TollPlan? bestPlan(List<TollNetwork> networks, RouteResult route) {
     TollPlan? best;

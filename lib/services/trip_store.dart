@@ -18,6 +18,9 @@ class SavedTrip {
   static const arrivedMeters = 300.0;
 
   final Place destination;
+
+  /// Stops not reached yet, in order.
+  final List<Place> stops;
   final RouteMode mode;
   final Map<RouteMode, RouteAvoid> avoids;
   final DateTime startedAt;
@@ -35,6 +38,7 @@ class SavedTrip {
 
   const SavedTrip({
     required this.destination,
+    this.stops = const [],
     required this.mode,
     required this.avoids,
     required this.startedAt,
@@ -52,6 +56,7 @@ class SavedTrip {
 
   Map<String, dynamic> toJson() => {
         'destination': destination.toJson(),
+        'stops': [for (final s in stops) s.toJson()],
         'mode': mode.name,
         'avoids': {
           for (final MapEntry(key: m, value: a) in avoids.entries)
@@ -73,6 +78,7 @@ class SavedTrip {
     final toll = j['tollPlan'] as Map<String, dynamic>?;
     return SavedTrip(
       destination: Place.fromJson(j['destination'] as Map<String, dynamic>),
+      stops: [for (final s in j['stops'] as List? ?? const []) Place.fromJson(s as Map<String, dynamic>)],
       mode: RouteMode.fromName(j['mode'] as String?),
       avoids: {
         for (final m in RouteMode.values)
