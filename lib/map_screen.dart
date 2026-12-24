@@ -2832,43 +2832,47 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
 
   /// Last searched destinations, shown while the search field is focused.
   Widget _buildRecent() {
-    return Card(
-      margin: const EdgeInsets.only(top: 8),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.5,
-        ),
-        child: ListView(
-          shrinkWrap: true,
-          padding: EdgeInsets.zero,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(
-                tr('Destinations récentes', 'Recent destinations'),
-                style: Theme.of(context).textTheme.labelLarge,
-              ),
-            ),
-            for (final r in _recent)
-              ListTile(
-                dense: true,
-                leading: const Icon(Icons.history),
-                title: Text(r.name),
-                subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
-                onTap: () {
-                  _addRecent(r);
-                  _selectDestination(r);
-                },
-                trailing: IconButton(
-                  icon: const Icon(Icons.close, size: 18),
-                  tooltip: tr('Retirer', 'Remove'),
-                  onPressed: () async {
-                    final list = await _recentStore.remove(r);
-                    if (mounted) setState(() => _recent = list);
-                  },
+    // Part of the search field: elsewhere, a click takes the focus away, and
+    // the list would vanish before the click ends (computers, web preview).
+    return TextFieldTapRegion(
+      child: Card(
+        margin: const EdgeInsets.only(top: 8),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.5,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: Text(
+                  tr('Destinations récentes', 'Recent destinations'),
+                  style: Theme.of(context).textTheme.labelLarge,
                 ),
               ),
-          ],
+              for (final r in _recent)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.history),
+                  title: Text(r.name),
+                  subtitle: r.subtitle.isEmpty ? null : Text(r.subtitle),
+                  onTap: () {
+                    _addRecent(r);
+                    _selectDestination(r);
+                  },
+                  trailing: IconButton(
+                    icon: const Icon(Icons.close, size: 18),
+                    tooltip: tr('Retirer', 'Remove'),
+                    onPressed: () async {
+                      final list = await _recentStore.remove(r);
+                      if (mounted) setState(() => _recent = list);
+                    },
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

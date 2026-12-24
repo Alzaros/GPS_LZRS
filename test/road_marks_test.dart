@@ -140,6 +140,17 @@ void main() {
     expect(await store.load(), isEmpty);
   });
 
+  testWidgets('the cross closes the choice and saves nothing', (tester) async {
+    final store = await pump(tester, () => [north(0), north(100)]);
+    await tester.tap(find.byType(FloatingActionButton));
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pump();
+    expect(find.text('Jolie'), findsNothing);
+    expect(find.byIcon(Icons.thumbs_up_down), findsOneWidget);
+    expect(await store.load(), isEmpty);
+  });
+
   test('marks changed at the same time are all kept', () async {
     SharedPreferences.setMockInitialValues({});
     final store = RoadMarkStore();

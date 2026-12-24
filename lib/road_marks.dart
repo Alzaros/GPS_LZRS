@@ -13,7 +13,8 @@ import 'services/road_marks.dart';
 const _prettyColor = Look.orange, _dullColor = Color(0xFF4A464C);
 
 /// One button while driving: a tap offers "Jolie" or "Moche" for the road
-/// just driven. Without an answer the choice closes by itself.
+/// just driven. The cross closes the choice; without an answer it closes by
+/// itself.
 class RoadMarkButton extends StatefulWidget {
   final RoadMarkStore store;
 
@@ -97,16 +98,31 @@ class _RoadMarkButtonState extends State<RoadMarkButton> {
   @override
   Widget build(BuildContext context) {
     if (_asked != null) {
-      return IntrinsicWidth(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _big(tr('Jolie', 'Pretty'), Icons.thumb_up, _prettyColor, () => _answer(true)),
-            const SizedBox(height: 10),
-            _big(tr('Moche', 'Dull'), Icons.thumb_down, _dullColor, () => _answer(false)),
-          ],
-        ),
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IntrinsicWidth(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _big(tr('Jolie', 'Pretty'), Icons.thumb_up, _prettyColor, () => _answer(true)),
+                const SizedBox(height: 10),
+                _big(tr('Moche', 'Dull'), Icons.thumb_down, _dullColor, () => _answer(false)),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          // Opened by mistake. Beside the answers: with the phone on its
+          // side there is no room above them.
+          FloatingActionButton.small(
+            heroTag: 'road-mark-close',
+            tooltip: tr('Fermer sans noter', 'Close without rating'),
+            foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
+            onPressed: _show,
+            child: const Icon(Icons.close),
+          ),
+        ],
       );
     }
     if (_saved case final saved?) {
