@@ -16,9 +16,9 @@ class Jam {
 
 /// Live jams and closures from the TomTom Traffic Incident Details API.
 ///
-/// Used only for the current request (never stored): the on-device engine
-/// is asked for a variant that avoids the jammed streets, and TomTom's live
-/// travel time then decides whether that variant really is faster.
+/// Used only for the current calculation (never stored): the on-device engine
+/// counts the jammed streets slower (see jam_costs.dart), and TomTom's live
+/// travel time then decides whether its route really is faster.
 class TrafficJamsService {
   final http.Client _client;
   TrafficJamsService([http.Client? client]) : _client = client ?? http.Client();
@@ -31,21 +31,36 @@ class TrafficJamsService {
   static bool worthAvoiding(int category, int magnitude, int delay) =>
       category == 8 || (category == 6 && (magnitude >= 2 || delay >= 60));
 
-  /// Incidents change slowly and the free quota is small (2,500 requests a
-  /// month): an answer is reused this long for any route inside its box.
-  static const cacheFor = Duration(minutes: 2);
+  /// How long an answer may be reused by later calculations: what its cache
+  /// headers allow (TomTom's terms, 11.4), and never more than 2 minutes since
+  /// jams change. Zero without such a header.
+  static Duration reusableFor(Map<String, String> headers) {
+    final control = (headers['cache-control'] ?? '').toLowerCase();
+    if (control.contains('no-store') || control.contains('no-cache')) return Duration.zero;
+    final maxAge = int.tryParse(RegExp(r'max-age\s*=\s*"?(\d+)').firstMatch(control)?.group(1) ?? '') ?? 0;
+    final age = int.tryParse(headers['age'] ?? '') ?? 0;
+    return Duration(seconds: (maxAge - age).clamp(0, 120).toInt());
+  }
 
   /// Set when TomTom refuses because the quota is spent: jam avoidance is
   /// then off, and the screen says so. Cleared by the next answer.
   bool quotaReached = false;
 
+  /// Answers that their headers allow to reuse.
   final List<_CachedBox> _cache = [];
 
-  /// Jams along [route]. Long trips are cut into up to 4 parts that each fit
-  /// TomTom's box limit.
-  Future<List<Jam>> around(List<LatLon> route) async {
+  /// Jams in the area of [route]. Long trips are cut into up to 4 parts that
+  /// each fit TomTom's box limit. The free quota is small (2,500 requests a
+  /// month): routes of the same [calculation] inside one box share one answer.
+  Future<List<Jam>> around(List<LatLon> route, {JamCalculation? calculation}) async {
     if (Config.tomtomKey.isEmpty || route.isEmpty) return const [];
-    return _around(route, 4);
+    final jams = await _around(route, 4, calculation ?? JamCalculation());
+    // A jam across two boxes comes twice, and must not count twice.
+    final seen = <(double, double, double, double, int)>{};
+    return [
+      for (final j in jams)
+        if (seen.add((j.line.first.lat, j.line.first.lon, j.line.last.lat, j.line.last.lon, j.delaySeconds))) j,
+    ];
   }
 
   /// Why the map's traffic tiles would not show, or null when they answer.
@@ -64,7 +79,7 @@ class TrafficJamsService {
     return null;
   }
 
-  Future<List<Jam>> _around(List<LatLon> route, int maxParts) async {
+  Future<List<Jam>> _around(List<LatLon> route, int maxParts, JamCalculation calculation) async {
     var minLat = route.first.lat, maxLat = minLat, minLon = route.first.lon, maxLon = minLon;
     for (final p in route) {
       if (p.lat < minLat) minLat = p.lat;
@@ -87,28 +102,33 @@ class TrafficJamsService {
       if (maxParts < 2 || route.length < 4) return const [];
       final half = route.length ~/ 2;
       final parts = await Future.wait([
-        _around(route.sublist(0, half + 1), maxParts ~/ 2),
-        _around(route.sublist(half), maxParts ~/ 2),
+        _around(route.sublist(0, half + 1), maxParts ~/ 2, calculation),
+        _around(route.sublist(half), maxParts ~/ 2, calculation),
       ]);
       return [...parts[0], ...parts[1]];
     }
     final now = DateTime.now();
-    _cache.removeWhere((c) => now.difference(c.at) > cacheFor);
-    for (final c in _cache) {
+    _cache.removeWhere((c) => !now.isBefore(c.until!));
+    for (final c in [...calculation._boxes, ..._cache]) {
       if (c.south <= minLat && c.north >= maxLat && c.west <= minLon && c.east >= maxLon) return c.jams;
     }
-    final entry = _CachedBox(minLat, minLon, maxLat, maxLon, now, _fetch(minLat, minLon, maxLat, maxLon));
-    _cache.add(entry);
+    late final _CachedBox entry;
+    entry = _CachedBox(minLat, minLon, maxLat, maxLon, _fetch(minLat, minLon, maxLat, maxLon, (reusable) {
+      if (reusable == Duration.zero) return;
+      entry.until = DateTime.now().add(reusable);
+      _cache.add(entry);
+    }));
+    calculation._boxes.add(entry);
     try {
       return await entry.jams;
     } catch (_) {
-      _cache.remove(entry);
+      calculation._boxes.remove(entry);
       rethrow;
     }
   }
 
-  Future<List<Jam>> _fetch(double minLat, double minLon, double maxLat, double maxLon) async {
-
+  Future<List<Jam>> _fetch(double minLat, double minLon, double maxLat, double maxLon,
+      void Function(Duration reusable) onAnswer) async {
     final uri = Uri.https('api.tomtom.com', '/traffic/services/5/incidentDetails', {
       'key': Config.tomtomKey,
       'bbox': '$minLon,$minLat,$maxLon,$maxLat',
@@ -120,7 +140,9 @@ class TrafficJamsService {
     if (res.statusCode == 403 || res.statusCode == 429) quotaReached = true;
     if (res.statusCode != 200) throw http.ClientException('HTTP ${res.statusCode}');
     quotaReached = false;
-    return parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
+    final jams = parse(jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>);
+    onAnswer(reusableFor(res.headers));
+    return jams;
   }
 
   static List<Jam> parse(Map<String, dynamic> json) {
@@ -143,11 +165,29 @@ class TrafficJamsService {
   }
 }
 
+/// One route calculation (both modes together): the jams asked for it,
+/// dropped with it.
+class JamCalculation {
+  final List<_CachedBox> _boxes = [];
+
+  /// Jams already placed on the engine's roads (see `JamCosts`).
+  final placed = <Jam, Future<SlowLine?>>{};
+}
+
+/// A road counted [factor] times slower than it is.
+class SlowLine {
+  final List<LatLon> points;
+  final double factor;
+  const SlowLine(this.points, this.factor);
+}
+
 class _CachedBox {
   final double south, west, north, east;
-  final DateTime at;
   final Future<List<Jam>> jams;
-  const _CachedBox(this.south, this.west, this.north, this.east, this.at, this.jams);
+
+  /// Set when later calculations may reuse this answer.
+  DateTime? until;
+  _CachedBox(this.south, this.west, this.north, this.east, this.jams);
 }
 
 /// Points on the jams that lie on [route], for Valhalla's `exclude_locations`

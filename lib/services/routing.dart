@@ -9,6 +9,7 @@ import '../demo.dart';
 import '../geo.dart';
 import '../i18n.dart';
 import 'driving_pace.dart';
+import 'jam_costs.dart';
 import 'mixed_route.dart';
 import 'offline_routing.dart';
 import 'safe_error.dart';
@@ -324,6 +325,10 @@ class RoutingService {
   /// minutes). Null when unknown.
   double? _maxLength;
 
+  /// Jams of the calculation in progress, shared between modes by [planAll].
+  JamCalculation? _sharedJams;
+  JamCalculation _calculation = JamCalculation();
+
   bool _fits(RouteResult r) => _maxLength == null || r.lengthMeters <= _maxLength!;
 
   /// [routes] within the distance cap, or all of them if none fits.
@@ -358,12 +363,14 @@ class RoutingService {
     void Function(RoutePlan)? onFirst,
   }) async {
     final errors = <RouteMode, Object>{};
+    final calculation = JamCalculation(); // the same jams for both modes
     final out = <RouteMode, RoutePlan>{};
     Future<void> compute(RouteMode m) async {
       try {
         // A separate service per mode: plan() keeps per-request state.
         out[m] = await (RoutingService(_client, _signals, _offline, _jams, _tolls)
-              .._scenicTime = Duration(milliseconds: mode == RouteMode.chill ? 4000 : 2000))
+              .._scenicTime = Duration(milliseconds: mode == RouteMode.chill ? 4000 : 2000)
+              .._sharedJams = calculation)
             .plan(from, to,
                 mode: m,
                 maxDetourPercent: maxDetourPercent,
@@ -427,6 +434,7 @@ class RoutingService {
     _maxLength = null;
     _urgent = urgent;
     _unreachable = false;
+    _calculation = _sharedJams ?? JamCalculation();
     final offline = _offline;
     RoutePlan? noTraffic;
     if (offline != null && await offline.isAvailable()) {
@@ -772,7 +780,7 @@ class RoutingService {
     final jamsService = _jams;
     if (route.trafficDelaySeconds < 60 || jamsService == null || Config.tomtomKey.isEmpty) return route;
     try {
-      final jams = jamExclusions(await jamsService.around(route.points), route.points);
+      final jams = jamExclusions(await jamsService.around(route.points, calculation: _calculation), route.points);
       if (jams.isEmpty) return route;
       final raw = await MixedRouteFinder(engine, avoid: avoid, heading: _heading, calm: mix.calm)
           .rebuild(from, to, mix, jams);
@@ -910,25 +918,47 @@ class RoutingService {
   RouteResult _better(RouteResult main, RouteResult? detour) =>
       detour != null && _fits(detour) && _cost(detour) < _cost(main) ? detour : main;
 
-  /// Our route again with the same [profile], with the streets that TomTom
-  /// reports as jammed or closed along [main] left out, so small empty
-  /// streets around a jam get a chance. Its live travel time (TomTom) then
-  /// decides. Null when there is no jam on [main] or no live travel time.
+  /// Our route again with the same [profile], computed with the jams and
+  /// closed roads that TomTom reports in the whole area: each one costs its
+  /// delay, so the engine weighs them all at once, stays in a jam when the
+  /// way around is longer, and does not leave one for another. Its live
+  /// travel time (TomTom) then decides. Null when there is no jam on [main]
+  /// or no live travel time.
   Future<RouteResult?> _avoidingJams(
       OfflineRouter engine, LatLon from, LatLon to, RouteResult main, EngineProfile profile) async {
     final jamsService = _jams;
     if (jamsService == null || Config.tomtomKey.isEmpty || _unreachable) return null;
     try {
-      final jams = await jamsService.around(main.points).timeout(_urgent ? urgentTimeout : Config.httpTimeout);
+      final jams = await jamsService
+          .around(main.points, calculation: _calculation)
+          .timeout(_urgent ? urgentTimeout : Config.httpTimeout);
       final avoid = jamExclusions(jams, main.points);
       if (avoid.isEmpty) return null;
-      final raw = (await engine.routes(from, to, profile, avoid: avoid, heading: _heading)).first;
+      final raw = await _throughJams(engine, from, to, main, profile, jams) ??
+          (await engine.routes(from, to, profile, avoid: avoid, heading: _heading)).first;
       final r = await _withTraffic(raw);
       // Without live traffic, its legal-speed time cannot be compared fairly.
       return identical(r, raw) ? null : r;
     } catch (_) {
       return null;
     }
+  }
+
+  /// The engine's route with every jam at its cost, or null when they cannot
+  /// all be placed on our roads: a jam of [main] left out would be ignored.
+  Future<RouteResult?> _throughJams(OfflineRouter engine, LatLon from, LatLon to, RouteResult main,
+      EngineProfile profile, List<Jam> jams) async {
+    final jamCosts = JamCosts(engine, _calculation);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final costs = await jamCosts.of(jams, main.points);
+      if (costs == null) return null;
+      try {
+        return (await engine.routes(from, to, profile.withSlow(costs), heading: _heading, strict: true)).first;
+      } on OfflineUnavailable {
+        if (attempt == 0) await jamCosts.dropRefused(EngineProfile.fastestNeutral);
+      }
+    }
+    return null;
   }
 
   Future<List<RouteResult>> _tryEngineAll(OfflineRouter engine, LatLon from, LatLon to, EngineProfile p,
