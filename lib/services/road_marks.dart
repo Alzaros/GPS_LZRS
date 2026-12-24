@@ -102,18 +102,24 @@ class RoadMarkStore {
   Future<void> _save(List<RoadMark> marks) async => (await SharedPreferences.getInstance())
       .setString(_key, jsonEncode([for (final m in marks.take(maxMarks)) m.toJson()]));
 
-  Future<void> add(RoadMark mark) async => _save([mark, ...await load()]);
+  /// One change at a time: a place found while a mark is made or deleted must
+  /// not lose the first or bring back the second.
+  Future<void> _last = Future.value();
+  Future<void> _change(List<RoadMark> Function(List<RoadMark>) edit) =>
+      _last = _last.catchError((_) {}).then((_) async => _save(edit(await load())));
 
-  Future<void> remove(RoadMark mark) async =>
-      _save([...await load()]..removeWhere((m) => m.time.millisecondsSinceEpoch == mark.time.millisecondsSinceEpoch));
+  Future<void> add(RoadMark mark) => _change((marks) => [mark, ...marks]);
+
+  Future<void> remove(RoadMark mark) => _change((marks) =>
+      [...marks]..removeWhere((m) => m.time.millisecondsSinceEpoch == mark.time.millisecondsSinceEpoch));
 
   /// Replaces the mark made at the same time, if it is still there.
-  Future<void> update(RoadMark mark) async => _save([
-        for (final m in await load())
+  Future<void> update(RoadMark mark) => _change((marks) => [
+        for (final m in marks)
           m.time.millisecondsSinceEpoch == mark.time.millisecondsSinceEpoch ? mark : m,
       ]);
 
-  Future<void> clear() async => (await SharedPreferences.getInstance()).remove(_key);
+  Future<void> clear() => _change((_) => const []);
 }
 
 /// The marks as plain text, one per line, oldest first: it can be pasted in a

@@ -139,4 +139,21 @@ void main() {
     expect(find.text('Jolie'), findsNothing);
     expect(await store.load(), isEmpty);
   });
+
+  test('marks changed at the same time are all kept', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = RoadMarkStore();
+    RoadMark mark(int minute) => RoadMark(
+        time: DateTime(2026, 12, 24, 10, minute), pretty: true, road: const [LatLon(46, 0), LatLon(46, 0.01)]);
+    await store.add(mark(1));
+    await Future.wait([
+      store.add(mark(2)),
+      store.update(mark(1).located(town: 'Aulnay')),
+      store.add(mark(3)),
+      store.remove(mark(2)),
+    ]);
+    final left = await store.load();
+    expect(left.map((m) => m.time.minute), [3, 1]);
+    expect(left.last.town, 'Aulnay');
+  });
 }

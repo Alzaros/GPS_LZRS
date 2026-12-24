@@ -129,6 +129,15 @@ void main() {
     expect(await costs.of([jam(46.05, 600)], const [from, to]), isEmpty);
   });
 
+  test('many closed roads far away do not hide a jam next to the route', () async {
+    final far = [for (var i = 0; i < JamCosts.maxJams + 20; i++) jam(47 + i / 100, 0, closed: true)];
+    final calculation = JamCalculation();
+    final near = jam(46.01, 300);
+    await JamCosts(OfflineRouter(JamEngine()), calculation).of([...far, near, jam(46.0, 600)], const [from, to]);
+    expect(calculation.placed, contains(near));
+    expect(calculation.placed, hasLength(JamCosts.maxJams));
+  });
+
   test('the ends of a line stay clear of crossings', () {
     const line = [LatLon(46, 0), LatLon(46, 0.00005), LatLon(46, 0.001), LatLon(46, 0.002), LatLon(46, 0.00204)];
     final inside = insideCrossings(line);

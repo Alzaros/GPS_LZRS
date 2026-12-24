@@ -81,6 +81,11 @@ void main() {
     expect(trip().worthResuming(now, const LatLon(46.3240, -0.4590)), isFalse);
   });
 
+  test('close to the destination with a stop still to come: offered', () {
+    final json = trip().toJson()..['stops'] = [const Place('Saintes', '', LatLon(45.7464, -0.6334)).toJson()];
+    expect(SavedTrip.fromJson(json).worthResuming(now, const LatLon(46.3240, -0.4590)), isTrue);
+  });
+
   test('the notification is pushed back on iPhone and never breaks the trip', () async {
     const channel = MethodChannel('gps_lzrs/trip_watch');
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
