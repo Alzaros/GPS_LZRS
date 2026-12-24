@@ -60,8 +60,9 @@ class MixedRouteFinder {
   /// The longest small-road part of [base] (kept from its start with
   /// [calmFirst], else to its end) that fits [limitSeconds] with the fast
   /// road after or before it: where they meet, and the time of the fast part.
-  /// Every share is tried from the longest one: the total does not grow
-  /// evenly, it drops near a motorway entrance.
+  /// The total grows with the share, though not quite evenly (it drops near a
+  /// motorway entrance): one share in [_stride] is tried from the longest
+  /// one, then those skipped just before the first that fits.
   Future<Junction?> farthest(LatLon from, LatLon to, RouteResult base, bool calmFirst, int limitSeconds) =>
       _known[(base, calmFirst, limitSeconds)] ??= _farthest(from, to, base, calmFirst, limitSeconds);
 
@@ -69,19 +70,37 @@ class MixedRouteFinder {
 
   Future<Junction?> _farthest(
       LatLon from, LatLon to, RouteResult base, bool calmFirst, int limitSeconds) async {
-    for (final (i, share) in _shares.indexed) {
+    Future<Junction?> at(int i) async {
+      final share = _shares[i];
       final via = _pointAt(base, calmFirst ? share : 1 - share);
       try {
         final fast = (await _engine.routes(calmFirst ? via : from, calmFirst ? to : via, _fast, attributes: false))
             .first
             .travelTimeSeconds;
-        if (fast + base.travelTimeSeconds * share <= limitSeconds) return (via: via, fastSeconds: fast, index: i);
+        return fast + base.travelTimeSeconds * share <= limitSeconds ? (via: via, fastSeconds: fast, index: i) : null;
       } on OfflineUnavailable {
-        continue;
+        return null;
       }
+    }
+
+    for (var i = 0; i < _shares.length; i += _stride) {
+      final fits = await at(i);
+      if (fits == null) continue;
+      for (var k = math.max(0, i - _stride + 1); k < i; k++) {
+        final longer = await at(k);
+        if (longer != null) return longer;
+      }
+      return fits;
+    }
+    // The last ones, when the shares do not end on a multiple.
+    for (var i = (_shares.length - 1) ~/ _stride * _stride + 1; i < _shares.length; i++) {
+      final fits = await at(i);
+      if (fits != null) return fits;
     }
     return null;
   }
+
+  static const _stride = 3;
 
   Future<MixedRoute?> _longest(
       LatLon from, LatLon to, RouteResult base, bool calmFirst, int limitSeconds) async {
@@ -104,12 +123,11 @@ class MixedRouteFinder {
   static const _partShares = [1.0, 0.85, 0.7, 0.55, 0.4];
 
   /// Mixes keeping some of [part], a small-road route that starts at [from]
-  /// ([calmFirst]) or ends at [to], within [limitSeconds]: the one with the
-  /// highest [value], or null.
+  /// ([calmFirst]) or ends at [to]: the longest one within [limitSeconds], or
+  /// null.
   Future<MixedRoute?> along(LatLon from, LatLon to, RouteResult part, bool calmFirst,
-      {required int limitSeconds, required double Function(RouteResult) value}) async {
+      {required int limitSeconds}) async {
     final total = part.cumulated.last;
-    MixedRoute? best;
     for (final share in _partShares) {
       final kept = calmFirst ? sliceRoute(part, 0, total * share) : sliceRoute(part, total * (1 - share), total);
       if (kept == null) continue;
@@ -118,18 +136,19 @@ class MixedRouteFinder {
       try {
         // Go on in the direction of arrival, not back.
         final fast = (await _engine.routes(calmFirst ? via : from, calmFirst ? to : via, _fast,
-                heading: calmFirst ? bearingDegrees(kept.points[n - 2], via) : heading))
+                heading: calmFirst ? bearingDegrees(kept.points[n - 2], via) : heading,
+                attributesWithin: limitSeconds - kept.travelTimeSeconds))
             .first;
         if (fast.majorRoadMeters == null) continue; // motorways unknown: it would look pretty
         final (first, second) = calmFirst ? (kept, fast) : (fast, kept);
         if (first.travelTimeSeconds + second.travelTimeSeconds > limitSeconds || turnsBack(first, second)) continue;
         final route = joinRoutes(first, second);
-        if (best == null || value(route) > value(best.route)) best = MixedRoute(route, via, calmFirst, _calm);
+        return MixedRoute(route, via, calmFirst, _calm); // a shorter part holds less pretty road
       } on OfflineUnavailable {
         continue;
       }
     }
-    return best;
+    return null;
   }
 
   /// [mix] again with the streets at [jams] left out of its fast part.

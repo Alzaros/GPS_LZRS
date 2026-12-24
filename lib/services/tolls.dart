@@ -102,7 +102,11 @@ class TollSaverService {
 
   List<TollNetwork>? _networks;
 
-  Future<List<TollNetwork>> _load() async {
+  Future<List<TollNetwork>>? _loading;
+
+  Future<List<TollNetwork>> _load() => _loading ??= _read();
+
+  Future<List<TollNetwork>> _read() async {
     if (_networks != null) return _networks!;
     final out = <TollNetwork>[];
     for (final f in ['asf_class1.json', 'aprr_class1.json', 'area_class1.json']) {
@@ -208,14 +212,8 @@ class TollSaverService {
 
   static TollPlan? _planOnNetwork(TollNetwork net, RouteResult route) {
     // Stations the route passes by, in road order.
-    final passed = <(TollStation, double)>[];
-    for (final s in net.stations) {
-      if (s == null) continue;
-      final p = projectOnPolyline(s.position, route.points);
-      if (p.distanceToLine <= _maxDistanceToRoute) passed.add((s, p.alongMeters));
-    }
+    final passed = _stationsOn(net, route, 0, route.cumulated.last);
     if (passed.length < 3) return null;
-    passed.sort((a, b) => a.$2.compareTo(b.$2));
 
     // Entry and exit: the first and last stations with a tariff between them.
     for (var a = 0; a < passed.length - 2; a++) {

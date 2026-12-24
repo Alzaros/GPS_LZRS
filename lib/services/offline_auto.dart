@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../config.dart';
 import '../geo.dart';
 import 'geocoding.dart';
+import 'offline_download.dart';
 
 /// Downloads the map around favourites automatically, on Wi-Fi only, so the
 /// usual trips still show a map without mobile data.
@@ -72,14 +73,14 @@ class OfflineAutoService {
         if (!await _onWifi()) return; // stop as soon as Wi-Fi is lost
         await setOfflineTileCountLimit(100000);
         for (final style in [Config.styleDay, Config.styleNight]) {
-          await downloadOfflineRegion(
+          await downloadWholeRegion(
             OfflineRegionDefinition(
               bounds: bounds,
               mapStyleUrl: style,
               minZoom: 5,
               maxZoom: maxZoom,
             ),
-            metadata: {'name': 'auto:$key'},
+            name: 'auto:$key',
           );
         }
         done[key] = DateTime.now().toIso8601String();

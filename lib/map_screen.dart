@@ -27,6 +27,7 @@ import 'services/alert_sound.dart';
 import 'services/danger_lines.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
+import 'services/offline_download.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
@@ -139,6 +140,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   bool _searching = false;
   String? _searchMessage;
   bool _loading = false;
+
+  /// While loading: the chosen mode is ready, the two others are not.
+  bool _firstShown = false;
   String? _error;
 
   // Navigation
@@ -158,6 +162,11 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Timer? _rerouteTimer;
   int _offRouteCount = 0;
   bool _rerouting = false;
+
+  /// What the search under way is for, and whether something happened since
+  /// (mode changed, road left) that calls for a new one right after it.
+  ({bool force, RouteMode mode})? _reroutingFor;
+  bool _rerouteAgain = false;
 
   /// Last search for another route, and the traffic delay on ours then.
   DateTime? _searchedAt;
@@ -197,6 +206,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// Learns the driver's own pace; [_fixTime] is the time of the last GPS fix.
   final _paceRecorder = PaceRecorder();
   DateTime? _fixTime;
+  double _fixAccuracy = 0;
 
   // The trip is kept on the phone while it lasts. Found again at startup,
   // it was cut short: [_interrupted] is offered until the driver answers.
@@ -230,6 +240,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     _rerouteTimer?.cancel();
     _keepTripTimer?.cancel();
     _nightTimer?.cancel();
+    _offlineTimer?.cancel();
     _demoTimer?.cancel();
     _debounce?.cancel();
     _wifiSub?.cancel();
@@ -404,7 +415,12 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   void _onPosition(Position p) {
     final first = _position == null;
     _position = LatLon(p.latitude, p.longitude);
+    final still = _fixTime == null ? Duration.zero : p.timestamp.difference(_fixTime!);
     _fixTime = p.timestamp;
+    _fixAccuracy = p.accuracy;
+    // The GPS says nothing while the car is parked: a break is not taken from
+    // Chill's time allowance, or the way on would be the motorway.
+    if (_navigating && still >= Config.breakAfter) _latestArrival = _latestArrival?.add(still);
     final speed = p.speed >= 0 ? p.speed * 3.6 : null;
     // The course is noise at walking pace: keep none rather than a wrong one.
     _heading = (speed ?? 0) >= 10 && p.heading >= 0 ? p.heading : null;
@@ -925,6 +941,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _error = null;
     });
     final request = ++_routeRequest;
+    _firstShown = false;
+    RoutePlan? first;
     try {
       final RoutePlan plan;
       if (_navigating) {
@@ -947,11 +965,27 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           maxDetourPercent: _detourPercent,
           avoidFor: (m) => _avoids[m] ?? const RouteAvoid(),
           tollAware: _tollAware,
+          onFirst: (p) {
+            if (!mounted || request != _routeRequest || _destination != to) return;
+            first = p;
+            _firstShown = true;
+            _applyPlan(p, fit: fit);
+          },
         );
         if (!mounted || request != _routeRequest || _destination != to) return;
-        _plans = plans;
         _tellQuota();
-        plan = plans[_mode] ?? plans.values.first;
+        final ready = plans[_mode] ?? plans.values.first;
+        // Another choice picked while the other modes were computed stays.
+        final picked = _plan?.chosen;
+        final touched = first != null && picked != null && !identical(picked, first!.chosen);
+        plan = touched ? ready.choose(picked) : ready;
+        _plans = {...plans, if (plans.containsKey(_mode)) _mode: plan};
+        if (first != null && identical(plan.chosen, _plan?.chosen)) {
+          // Same route: only the other choices are new.
+          setState(() => _plan = plan);
+          await _drawRoute();
+          return;
+        }
       }
       // Destination cleared or changed meanwhile: drop this result.
       if (!mounted || request != _routeRequest || _destination != to) return;
@@ -995,7 +1029,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     // Danger zones are computed in the background (camera list may download once).
     if (!sameZones) {
       (Demo.enabled ? Future.value(Demo.zones(next)) : _dangerZones.zonesFor(next)).then((z) {
-        if (!mounted || !identical(_plan, plan)) return;
+        if (!mounted || !identical(_plan?.chosen, next)) return;
         final all = DangerZoneService.mergeZones([?carried, ...z]);
         // Still the zone already announced, maybe longer: no second beep.
         if (carried != null) _markAlerted(_alertedZones, next.cumulated.last - all.first.endMeters);
@@ -1042,7 +1076,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   // ---------------------------------------------------------------- Navigation
 
   void _startNavigation() {
+    _routeRequest++; // the other modes are not needed any more
     setState(() {
+      _loading = false;
       _plans = const {}; // rerouting while driving makes them stale
       _navigating = true;
       _following = true;
@@ -1108,6 +1144,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       _zoneText = null;
       _proposal = null;
     });
+    _rerouteAgain = false;
     _proposalTimer?.cancel();
     _alertTimer?.cancel();
     _listenPosition(); // no GPS in the background without a trip
@@ -1167,7 +1204,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     });
     final from = _position;
     if (from == null) return; // _checkInterrupted goes on at the first fix
-    final latest = trip.latestArrival;
+    // The time spent with the app closed is a break too.
+    final latest = trip.latestArrival?.add(DateTime.now().difference(trip.lastSeen));
     final RoutePlan plan;
     try {
       plan = await _routing.plan(
@@ -1320,28 +1358,34 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   /// appeared on ours, or every few minutes, and offered (accept / ignore)
   /// when it is worth it (see [pickOffer]). The road never changes by itself.
   Future<void> _reroute({bool force = false}) async {
-    if (_rerouting || !_navigating) return;
+    if (!_navigating) return;
+    if (_rerouting) {
+      final now = _reroutingFor;
+      if (force && (now == null || !now.force || now.mode != _mode)) _rerouteAgain = true;
+      return;
+    }
     // Preview: the simulated car follows its route; only a mode change reroutes.
     if (Demo.enabled && !force) return;
     final from = _position, to = _destination;
     if (from == null || to == null) return;
     _rerouting = true;
+    _reroutingFor = (force: force, mode: _mode);
     try {
       var current = _plan?.chosen;
       if (!force && current != null) {
         final before = _plan!;
         final live = await _routing.refresh(current, _guidance?.alongMeters ?? 0);
-        if (!mounted || !_navigating || !identical(_plan, before)) return;
+        if (!mounted || !_navigating || _rerouteAgain || !identical(_plan, before)) return;
         if (live == null) return; // no network: keep the route and its times
         current = live;
         await _applyPlan(RoutePlan(live, before.fastest), keepAlerts: true);
-        if (!mounted || !_navigating || _destination != to || !_shouldSearch(live)) return;
+        if (!mounted || !_navigating || _rerouteAgain || _destination != to || !_shouldSearch(live)) return;
       }
       final shown = _plan;
       if (!force && current != null) {
         // A small detour around the jams first: same trip, few requests.
         final local = await _routing.localDetour(current, _mode, avoid: _avoid, tollAware: _tollAware);
-        if (!mounted || !_navigating || !identical(_plan, shown)) return;
+        if (!mounted || !_navigating || _rerouteAgain || !identical(_plan, shown)) return;
         final offer = local == null ? null : _pickOffer(current, [local]);
         if (offer != null) {
           _searchedAt = DateTime.now();
@@ -1363,13 +1407,15 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
             ? math.max(0, latest.difference(DateTime.now()).inSeconds)
             : null,
         tollAware: _tollAware,
+        urgent: force,
       );
-      if (!mounted || !_navigating || _destination != to) return;
+      if (!mounted || !_navigating || _rerouteAgain || _destination != to) return;
       _searchedAt = DateTime.now();
       _tellQuota();
       if (force || current == null) {
         if (_mode == RouteMode.chill) _latestArrival ??= _chillDeadline(plan);
         _searchedDelay = plan.chosen.trafficDelaySeconds;
+        _dropProposal(); // it left from the road before
         await _applyPlan(plan);
         return;
       }
@@ -1382,8 +1428,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       // keep the current route when offline
     } finally {
       _rerouting = false;
+      _reroutingFor = null;
       _offRouteCount = 0;
+      if (_rerouteAgain) {
+        _rerouteAgain = false;
+        if (mounted) unawaited(_reroute(force: true));
+      }
     }
+  }
+
+  void _dropProposal() {
+    _proposalTimer?.cancel();
+    if (_proposal != null) setState(() => _proposal = null);
   }
 
   RouteResult? _pickOffer(RouteResult current, List<RouteResult> candidates) =>
@@ -1432,6 +1488,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         ? const Duration(minutes: 1)
         : Config.rerouteEvery;
     _rerouteTimer = Timer.periodic(every, (_) => _reroute());
+    _dropProposal(); // made for the other mode
     _reroute(force: true);
   }
 
@@ -1468,7 +1525,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       return;
     }
     if (g.distanceToRoute > Config.offRouteMeters) {
-      if (++_offRouteCount >= 3) _reroute(force: true);
+      // A very rough position (tunnel, car park) says nothing.
+      if (_fixAccuracy <= Config.roughFixMeters && ++_offRouteCount >= 3) _reroute(force: true);
     } else {
       _offRouteCount = 0;
     }
@@ -1919,35 +1977,20 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       final styles = [Config.styleDay, Config.styleNight];
       for (var i = 0; i < styles.length; i++) {
         final step = i == 0 ? tr('jour', 'day') : tr('nuit', 'night');
-        // On iOS the download future may never complete after 100 %, so the
-        // step also ends on the Success event or when progress reaches 100.
-        final done = Completer<void>();
-        unawaited(downloadOfflineRegion(
+        await downloadWholeRegion(
           OfflineRegionDefinition(
             bounds: bounds,
             mapStyleUrl: styles[i],
             minZoom: 5,
             maxZoom: 14,
           ),
-          metadata: {'name': '${_destination?.name ?? tr('Trajet', 'Trip')} ($step)'},
-          onEvent: (e) {
-            if (e is Success) {
-              if (!done.isCompleted) done.complete();
-            } else if (e is Error) {
-              if (!done.isCompleted) done.completeError(e.cause);
-            } else if (e is InProgress) {
-              if (mounted) {
-                _showOfflineStatus('${tr('Carte hors ligne', 'Offline map')} ($step) : ${e.progress.round()} %');
-              }
-              if (e.progress >= 100 && !done.isCompleted) done.complete();
+          name: '${_destination?.name ?? tr('Trajet', 'Trip')} ($step)',
+          onProgress: (percent) {
+            if (mounted) {
+              _showOfflineStatus('${tr('Carte hors ligne', 'Offline map')} ($step) : ${percent.round()} %');
             }
           },
-        ).then((_) {
-          if (!done.isCompleted) done.complete();
-        }, onError: (Object e) {
-          if (!done.isCompleted) done.completeError(e);
-        }));
-        await done.future.timeout(const Duration(minutes: 10));
+        );
       }
       if (mounted) _showOfflineStatus(_offlineDone);
     } catch (e) {
@@ -1987,7 +2030,18 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     });
   }
 
+  /// The settings that change the routes or their times.
+  Object _routeSettings() => (
+        _detourPercent,
+        _tollAware,
+        Config.tomtomKey,
+        L10n.lang,
+        DrivingPace.current.enabled,
+        DrivingPace.current.stats.isEmpty,
+      );
+
   void _openSettings() {
+    final before = _routeSettings();
     showModalBottomSheet<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -2155,7 +2209,10 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         },
       ),
     ).whenComplete(() {
-      if (_destination != null && !_navigating) _computeRoute();
+      // Nine routes cost many TomTom requests: only when it changes something.
+      if (mounted && _destination != null && !_navigating && (_plan == null || _routeSettings() != before)) {
+        _computeRoute();
+      }
     });
   }
 
@@ -2888,7 +2945,8 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                   : (v) => _switchMode(v.first),
             ),
           ),
-          const SizedBox(height: 8),
+          // Same height with and without: nothing moves under the finger.
+          SizedBox(height: 8, child: _loading ? const Center(child: LinearProgressIndicator(minHeight: 3)) : null),
           _buildAvoidOptions(),
           const SizedBox(height: 4),
           Wrap(
@@ -2942,7 +3000,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
-              onPressed: _loading ? null : _startNavigation,
+              onPressed: _loading && !_firstShown ? null : _startNavigation,
               icon: const Icon(Icons.navigation),
               label: Text(tr('Démarrer', 'Start')),
             ),

@@ -32,7 +32,7 @@ class ValhallaRouter {
   Future<Map<String, dynamic>> route(Map<String, dynamic> request) =>
       _call('route', request);
 
-  /// Valhalla `trace_attributes` action.
+  /// Valhalla `trace_attributes` action. Throws like [route].
   Future<Map<String, dynamic>> traceAttributes(Map<String, dynamic> request) =>
       _call('traceAttributes', request);
 
@@ -43,6 +43,12 @@ class ValhallaRouter {
 
   Future<Map<String, dynamic>> _call(String method, Map<String, dynamic> request) async {
     final raw = await _channel.invokeMethod<String>(method, {'request': jsonEncode(request)});
-    return jsonDecode(raw!) as Map<String, dynamic>;
+    final answer = jsonDecode(raw!) as Map<String, dynamic>;
+    // The engine does not fail: it answers an error document, whose keys
+    // depend on where the error comes from (Valhalla or its iOS wrapper).
+    if (answer['trip'] == null && answer['edges'] == null) {
+      throw PlatformException(code: 'valhalla', message: '${answer['error'] ?? answer['message'] ?? 'no answer'}');
+    }
+    return answer;
   }
 }

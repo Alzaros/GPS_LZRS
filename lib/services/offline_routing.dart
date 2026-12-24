@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:valhalla_router/valhalla_router.dart';
 
@@ -155,15 +157,51 @@ class OfflineRouter {
   /// The engine refuses the whole request when it cannot follow one of the
   /// profile's dull roads (a closed street on it, for example): the route is
   /// then computed without them, unless [strict].
+  ///
+  /// [attributesWithin]: attributes are skipped too for a route longer than
+  /// this many seconds, which the caller drops anyway.
   Future<List<RouteResult>> routes(LatLon from, LatLon to, EngineProfile profile,
-      {List<LatLon> avoid = const [], double? heading, bool attributes = true, bool strict = false}) async {
+      {List<LatLon> avoid = const [],
+      double? heading,
+      bool attributes = true,
+      int? attributesWithin,
+      bool strict = false}) async {
     if (!await _engine.open()) throw OfflineUnavailable('no tiles');
+    Future<List<RouteResult>> ask() => _ask(from, to, profile,
+        avoid: avoid, heading: heading, attributes: attributes, attributesWithin: attributesWithin, strict: strict);
+    // Each search for pretty roads declares other dull lines: not worth keeping.
+    if (profile.dull.isNotEmpty) return ask();
+    final key = '${profile.label} $attributes $attributesWithin '
+        '${jsonEncode(buildRouteRequest(from, to, profile, avoid: avoid, heading: heading))}';
+    final known = _answers.remove(key) ?? ask();
+    _answers[key] = known; // last used, last dropped
+    if (_answers.length > _maxAnswers) _answers.remove(_answers.keys.first);
+    try {
+      return [for (final r in await known) r.copy()];
+    } catch (_) {
+      if (identical(_answers[key], known)) _answers.remove(key);
+      rethrow;
+    }
+  }
+
+  /// Latest answers. The three modes ask for many identical routes, one after
+  /// the other since the engine handles one request at a time.
+  final _answers = <String, Future<List<RouteResult>>>{};
+  static const _maxAnswers = 80;
+
+  Future<List<RouteResult>> _ask(LatLon from, LatLon to, EngineProfile profile,
+      {required List<LatLon> avoid,
+      required double? heading,
+      required bool attributes,
+      required int? attributesWithin,
+      required bool strict}) async {
     final Map<String, dynamic> json;
     try {
       json = await _engine.route(buildRouteRequest(from, to, profile, avoid: avoid, heading: heading));
     } on PlatformException catch (e) {
       if (profile.dull.isNotEmpty && !strict) {
-        return routes(from, to, profile.withDull(const [], 0), avoid: avoid, heading: heading, attributes: attributes);
+        return routes(from, to, profile.withDull(const [], 0),
+            avoid: avoid, heading: heading, attributes: attributes, attributesWithin: attributesWithin);
       }
       throw OfflineUnavailable(e.message ?? e.code);
     }
@@ -176,7 +214,8 @@ class OfflineRouter {
       for (final trip in trips) {
         final shape = ((trip['legs'] as List).first as Map)['shape'] as String;
         Map<String, dynamic>? edges;
-        if (attributes) {
+        final seconds = ((trip['summary'] as Map)['time'] as num).round();
+        if (attributes && (attributesWithin == null || seconds <= attributesWithin)) {
           try {
             edges = await _engine.traceAttributes(buildAttributesRequest(shape));
           } catch (_) {
