@@ -19,6 +19,7 @@ import 'look.dart';
 import 'map_overlays.dart';
 import 'map_style.dart';
 import 'navigation.dart';
+import 'offline_maps_tile.dart';
 import 'road_marks.dart';
 import 'route_line.dart';
 import 'services/driving_pace.dart';
@@ -32,7 +33,7 @@ import 'services/alert_sound.dart';
 import 'services/danger_lines.dart';
 import 'services/danger_zones.dart';
 import 'services/offline_auto.dart';
-import 'services/offline_download.dart';
+import 'services/offline_maps.dart';
 import 'services/signals.dart';
 import 'services/tolls.dart';
 import 'services/traffic_jams.dart';
@@ -306,7 +307,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     });
     if (!_navigating) _tripWatch.stop(); // the card says it from now on
     _checkInterrupted();
-    if (Demo.enabled) return; // no downloads in the web preview
+    if (Demo.enabled) return; // no Wi-Fi to follow in the web preview
     _runOfflineAuto();
     _wifiSub = _offlineAuto.wifiChanges.listen((wifi) {
       if (wifi) _runOfflineAuto();
@@ -1758,6 +1759,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _runOfflineAuto() async {
+    if (Demo.enabled) return; // no downloads in the web preview
     Place? home;
     for (final f in _favorites) {
       if (_isHomeName(f.name)) home = f;
@@ -2110,6 +2112,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   Future<void> _removeFavorite(Place fav) async {
     setState(() => _favorites = _favorites.where((f) => f != fav).toList());
     await _favoritesStore.save(_favorites);
+    _runOfflineAuto(); // deletes its offline map
   }
 
   /// Stored name of the home favourite (shown as "Home" in English).
@@ -2269,8 +2272,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
       northeast: LatLng(maxLat + pad, maxLon + pad),
     );
     try {
-      await setOfflineTileCountLimit(100000);
-      await downloadWholeRegion(
+      await OfflineMaps().download(
         OfflineRegionDefinition(
           bounds: bounds,
           mapStyleUrl: Config.offlineStyle,
@@ -2514,6 +2516,9 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                       _paceRecorder.take();
                     },
                   ),
+                ]),
+                _settingsGroup(ctx, tr('Cartes hors ligne', 'Offline maps'), [
+                  const OfflineMapsTile(padding: _linePadding),
                 ]),
                 _settingsGroup(ctx, tr('Autres', 'Other'), [
                 ListTile(

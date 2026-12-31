@@ -18,6 +18,7 @@ typedef StartDownload = Future<OfflineRegion> Function(
 Future<void> downloadWholeRegion(
   OfflineRegionDefinition definition, {
   required String name,
+  Map<String, dynamic> metadata = const {},
   void Function(double percent)? onProgress,
   Duration stalled = const Duration(minutes: 2),
   StartDownload start = downloadOfflineRegion,
@@ -42,7 +43,7 @@ Future<void> downloadWholeRegion(
   alive();
   unawaited(start(
     definition,
-    metadata: {'name': name},
+    metadata: {...metadata, 'name': name},
     onEvent: (e) {
       if (e is Success) {
         succeed();
