@@ -738,7 +738,7 @@ class RoutingService {
       final slowest = plain.isEmpty ? legalLimit : math.max(legalLimit, (plain.first.travelTimeSeconds * 1.2).round());
       for (final r in found.routes.where((r) => r.travelTimeSeconds <= slowest)) {
         await _tolls.price(r);
-        profileOf[r] = found.profile;
+        profileOf[r] = found.profiles[r]!;
         scenicRoutes.add(r);
       }
     }
@@ -841,7 +841,7 @@ class RoutingService {
     final partLimit = limitSeconds - far.fastSeconds;
     final found = await ScenicFinder(engine, grid, maxTime: maxTime).find(calmFirst ? from : far.via,
         calmFirst ? far.via : to, EngineProfile.chill.first.withAvoid(avoid.copyWith(motorways: true)),
-        limitSeconds: partLimit, heading: calmFirst ? _heading : null);
+        limitSeconds: partLimit, heading: calmFirst ? _heading : null, cutLater: true);
     if (found.routes.isEmpty) return const [];
     // The best compromise, the best one that fits as it is, and the one with
     // the most pretty road, which may do once cut short.
@@ -851,10 +851,9 @@ class RoutingService {
       ...byScore.where((r) => r.travelTimeSeconds <= partLimit).take(1),
       byScore.reduce((a, b) => b.scenery!.prettyMeters > a.scenery!.prettyMeters ? b : a),
     };
-    final finder = MixedRouteFinder(engine, avoid: avoid, heading: _heading, calm: found.profile);
     final mixes = [
       for (final part in parts)
-        await finder.along(from, to, part, calmFirst, limitSeconds: limitSeconds),
+        await MixedRouteFinder(engine, avoid: avoid, heading: _heading, calm: found.profiles[part]).along(from, to, part, calmFirst, limitSeconds: limitSeconds),
     ];
     return mixes.nonNulls.toList();
   }

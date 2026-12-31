@@ -47,9 +47,20 @@ class ScenicTaste {
   /// most pretty km wins, and any other km of small road counts this much.
   static const plainSmallRoad = 0.15;
 
-  /// [boredom], given to the engine while it looks for a prettier way. The
-  /// second value is used when the first one leads too far.
-  static const pushes = [boredom, 0.7];
+  /// Successive searches: [boredom] or less as `push`, and how dull a road
+  /// never judged is taken to be (`usual`). From prudent to bold: the lower
+  /// `usual`, the further the engine goes to try other roads. `speed` (km/h)
+  /// is the most the engine counts on: a small road beside a straight main
+  /// road is then worth as much.
+  static const searches = [
+    (push: boredom, usual: 1.0, speed: 75),
+    (push: boredom, usual: 0.7, speed: 75),
+    (push: boredom, usual: 0.4, speed: 75),
+    (push: boredom, usual: 0.0, speed: 75),
+  ];
+
+  /// Used when even the most prudent search is too long.
+  static const softSearch = (push: 0.7, usual: 1.0, speed: 95);
 }
 
 /// Woods, water and buildings of the region (assets/nature_grid.bin.gz, see
@@ -269,19 +280,19 @@ class DullLine {
   const DullLine(this.points, this.dullness);
 }
 
-/// What [ScenicFinder] found: routes with their scenery, prettiest search
-/// first, and the profile that leads the engine along pretty roads.
+/// What [ScenicFinder] found: routes with their scenery, last search first,
+/// and for each the profile that gives it.
 class ScenicSearch {
-  final List<RouteResult> routes;
-  final EngineProfile profile;
-  const ScenicSearch(this.routes, this.profile);
+  final Map<RouteResult, EngineProfile> profiles;
+  const ScenicSearch(this.profiles);
+
+  List<RouteResult> get routes => profiles.keys.toList();
 }
 
 /// Looks for a pretty way with the engine, which knows nothing of scenery:
 /// the route it gives is judged, its dull parts are declared slower, and it
 /// is asked again until its answer holds no dull part it was not told about.
-/// Roads never judged count as pretty, so nothing better is left aside: the
-/// last answer is then the best compromise between time and scenery.
+/// Then again, more boldly (see [ScenicTaste.searches]).
 class ScenicFinder {
   final OfflineRouter _engine;
   final NatureGrid? grid;
@@ -297,55 +308,61 @@ class ScenicFinder {
   /// the engine takes longer with many lines.
   static const _pieceMeters = 400.0, _lineMeters = 6000.0;
 
-  /// [profile] gives the other rules. [limitSeconds]: legal-speed time above
-  /// which the second, softer push is tried.
+  /// [profile] gives the other rules. [limitSeconds]: legal-speed time the
+  /// routes should fit; a search that keeps going over it is given up, unless
+  /// [cutLater]: the routes will be cut short, so the prettiest is wanted.
   Future<ScenicSearch> find(LatLon from, LatLon to, EngineProfile profile,
-      {required int limitSeconds, double? heading}) async {
+      {required int limitSeconds, double? heading, bool cutLater = false}) async {
     final clock = Stopwatch()..start();
     final judged = <(int, int, int)>{};
     var lines = <DullLine>[], fresh = <DullLine>[];
-    final routes = <RouteResult>[];
-    var best = profile;
+    final found = <(RouteResult, EngineProfile)>[];
     calls = 0;
-    for (final (n, push) in ScenicTaste.pushes.indexed) {
-      // The first push leaves something for the second one, unless even the
-      // quickest route is over the limit.
-      bool more() {
-        final all = n > 0 || (routes.isNotEmpty && routes.last.travelTimeSeconds > limitSeconds);
-        final share = all ? 1.0 : 0.6;
-        return calls < maxCalls * share && clock.elapsed < maxTime * share;
-      }
 
-      Future<RouteResult?> ask(List<DullLine> dull) async {
-        calls++;
-        try {
-          return (await _engine.routes(from, to, profile.withDull(dull, push), heading: heading, strict: true)).first;
-        } on OfflineUnavailable {
-          return null;
-        }
+    Future<RouteResult?> ask(EngineProfile p) async {
+      calls++;
+      try {
+        return (await _engine.routes(from, to, p, heading: heading, strict: true)).first;
+      } on OfflineUnavailable {
+        return null;
       }
+    }
 
-      RouteResult? last;
-      while (more()) {
-        var r = await ask([...lines, ...fresh]);
+    /// False when there is no point in a bolder search.
+    Future<bool> search(({double push, double usual, int speed}) how) async {
+      final base = profile.withTopSpeed(how.speed);
+      EngineProfile told() => base.withDull([...lines, ...fresh], how.push, usual: how.usual);
+      var tooLong = 0;
+      while (calls < maxCalls && clock.elapsed < maxTime) {
+        var asked = told();
+        var r = await ask(asked);
         if (r == null && fresh.isNotEmpty) {
-          fresh = await _recognised(fresh, profile);
-          r = await ask([...lines, ...fresh]);
+          fresh = await _recognised(fresh, base);
+          asked = told();
+          r = await ask(asked);
         }
         lines = [...lines, ...fresh];
         fresh = const [];
-        if (r == null) break;
+        if (r == null) return false;
         r.scenery = Scenery.ofRoute(r, grid);
-        last = r;
-        best = profile.withDull(lines, push);
-        routes.insert(0, r);
+        found.insert(0, (r, asked));
         fresh = _newLines(r, judged);
-        if (fresh.isEmpty) break;
+        if (!cutLater && r.travelTimeSeconds > limitSeconds && ++tooLong == 2) return false;
+        if (fresh.isEmpty) return true;
       }
-      if (last == null || last.travelTimeSeconds <= limitSeconds) break;
-      if (routes.last.travelTimeSeconds > limitSeconds) break;
+      return false;
     }
-    return ScenicSearch(distinctRoutes(routes), best);
+
+    for (final (i, how) in ScenicTaste.searches.indexed) {
+      if (await search(how)) continue;
+      if (i == 0 && !cutLater && !found.any((f) => f.$1.travelTimeSeconds <= limitSeconds)) await search(ScenicTaste.softSearch);
+      break;
+    }
+    final kept = distinctRoutes([for (final (r, _) in found) r]);
+    return ScenicSearch({
+      for (final (r, p) in found)
+        if (kept.any((k) => identical(k, r))) r: p,
+    });
   }
 
   /// [lines] without those that the engine does not recognise on its map

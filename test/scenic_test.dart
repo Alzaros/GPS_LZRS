@@ -138,9 +138,19 @@ void main() {
       final found = await ScenicFinder(OfflineRouter(e), null).find(from, to, EngineProfile.chill.first, limitSeconds: 900);
       expect(found.routes.first.travelTimeSeconds, 720);
       expect(found.routes.last.travelTimeSeconds, 600);
-      expect(found.profile.dull, isNotEmpty);
+      expect(found.profiles[found.routes.first]!.dull, isNotEmpty);
+      // A wide straight road is worth no more than a small one.
+      expect((e.requests.first['costing_options'] as Map)['auto']['top_speed'], ScenicTaste.searches.first.speed);
       final factors = [for (final l in e.requests[1]['linear_cost_factors'] as List) (l as Map)['factor'] as double];
       expect(factors.every((f) => f > 1), isTrue); // Valhalla refuses less than 1
+    });
+
+    test('only roads duller than usual are declared', () {
+      Map<String, dynamic> ask(double dullness, double usual) => OfflineRouter.buildRouteRequest(from, to,
+          EngineProfile.chill.first.withDull([DullLine(road(), dullness)], ScenicTaste.boredom, usual: usual));
+      expect(ask(0.6, 0.7)['linear_cost_factors'], isEmpty);
+      expect(((ask(1.5, 1)['linear_cost_factors'] as List).single as Map)['factor'], closeTo(3.4 / 2.6, 0.01));
+      expect(((ask(1.5, 0)['linear_cost_factors'] as List).single as Map)['factor'], closeTo(3.4, 0.01));
     });
 
     test('lines that the engine does not recognise never lose the route', () async {

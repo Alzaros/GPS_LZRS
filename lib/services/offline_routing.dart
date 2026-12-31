@@ -29,10 +29,23 @@ class EngineProfile {
   final bool excludeFerries;
   final int alternates;
 
+  /// Highest speed (km/h) the engine counts on, or null. With a low one, a
+  /// wide straight road is worth no more than the small one next to it. Only
+  /// the choice of roads changes: times are put right afterwards.
+  final int? topSpeed;
+
   /// Dull roads, counted slower than they are so that prettier ones win: a
   /// fully dull one takes 1 + [dullPush] times its time.
   final List<DullLine> dull;
   final double dullPush;
+
+  /// How dull a road is expected to be when nobody has judged it, 0 to 1:
+  /// only roads duller than this are counted slower. With 0 the engine runs
+  /// after every unknown road.
+  final double usualDull;
+
+  /// How many times slower than it is a road this dull is counted.
+  double dullFactor(double dullness) => (1 + dullness * dullPush) / (1 + usualDull * dullPush);
 
   /// Live jams, counted slower for this request only.
   final List<SlowLine> slow;
@@ -46,8 +59,10 @@ class EngineProfile {
     this.excludeHighways = false,
     this.excludeFerries = false,
     this.alternates = 0,
+    this.topSpeed,
     this.dull = const [],
     this.dullPush = 0,
+    this.usualDull = 0,
     this.slow = const [],
   });
 
@@ -77,73 +92,58 @@ class EngineProfile {
     EngineProfile('Balade', useHighways: 0.3, useTolls: 0.4),
   ];
 
-  /// The same profile asking the engine for [n] alternates as well.
-  EngineProfile withAlternates(int n) => EngineProfile(
+  EngineProfile _copy({
+    double? useTolls,
+    bool? excludeTolls,
+    bool? excludeHighways,
+    bool? excludeFerries,
+    int? alternates,
+    int? topSpeed,
+    List<DullLine>? dull,
+    double? dullPush,
+    double? usualDull,
+    List<SlowLine>? slow,
+  }) =>
+      EngineProfile(
         label,
         useHighways: useHighways,
-        useTolls: useTolls,
+        useTolls: useTolls ?? this.useTolls,
         useDistance: useDistance,
         shortest: shortest,
-        excludeTolls: excludeTolls,
-        excludeHighways: excludeHighways,
-        excludeFerries: excludeFerries,
-        alternates: n,
-        dull: dull,
-        dullPush: dullPush,
-        slow: slow,
+        excludeTolls: excludeTolls ?? this.excludeTolls,
+        excludeHighways: excludeHighways ?? this.excludeHighways,
+        excludeFerries: excludeFerries ?? this.excludeFerries,
+        alternates: alternates ?? this.alternates,
+        topSpeed: topSpeed ?? this.topSpeed,
+        dull: dull ?? this.dull,
+        dullPush: dullPush ?? this.dullPush,
+        usualDull: usualDull ?? this.usualDull,
+        slow: slow ?? this.slow,
       );
+
+  /// The same profile asking the engine for [n] alternates as well.
+  EngineProfile withAlternates(int n) => _copy(alternates: n);
+
+  /// The same profile counting on [kmh] at most (see [topSpeed]).
+  EngineProfile withTopSpeed(int kmh) => _copy(topSpeed: kmh);
 
   /// The same profile counting the [lines] slower (see [dull]).
-  EngineProfile withDull(List<DullLine> lines, double push) => EngineProfile(
-        label,
-        useHighways: useHighways,
-        useTolls: useTolls,
-        useDistance: useDistance,
-        shortest: shortest,
-        excludeTolls: excludeTolls,
-        excludeHighways: excludeHighways,
-        excludeFerries: excludeFerries,
-        alternates: alternates,
-        dull: lines,
-        dullPush: push,
-        slow: slow,
-      );
+  EngineProfile withDull(List<DullLine> lines, double push, {double usual = 0}) =>
+      _copy(dull: lines, dullPush: push, usualDull: usual);
 
   /// The same profile counting the jammed [lines] slower (see [slow]).
-  EngineProfile withSlow(List<SlowLine> lines) => EngineProfile(
-        label,
-        useHighways: useHighways,
-        useTolls: useTolls,
-        useDistance: useDistance,
-        shortest: shortest,
-        excludeTolls: excludeTolls,
-        excludeHighways: excludeHighways,
-        excludeFerries: excludeFerries,
-        alternates: alternates,
-        dull: dull,
-        dullPush: dullPush,
-        slow: lines,
-      );
+  EngineProfile withSlow(List<SlowLine> lines) => _copy(slow: lines);
 
   /// The same profile with the per-trip exclusions added.
   EngineProfile withAvoid(RouteAvoid avoid) {
     if (!avoid.any) return this;
-    final tolls = avoid.tolls, motorways = avoid.motorways, ferries = avoid.ferries;
-    return EngineProfile(
-      label,
-      // Kept: motorways are excluded anyway, and this still tells how much
-      // the nationales are welcome.
-      useHighways: useHighways,
-      useTolls: tolls ? 0.0 : useTolls,
-      useDistance: useDistance,
-      shortest: shortest,
-      excludeTolls: excludeTolls || tolls,
-      excludeHighways: excludeHighways || motorways,
-      excludeFerries: excludeFerries || ferries,
-      alternates: alternates,
-      dull: dull,
-      dullPush: dullPush,
-      slow: slow,
+    return _copy(
+      // useHighways is kept: motorways are excluded anyway, and it still
+      // tells how much the nationales are welcome.
+      useTolls: avoid.tolls ? 0.0 : null,
+      excludeTolls: excludeTolls || avoid.tolls,
+      excludeHighways: excludeHighways || avoid.motorways,
+      excludeFerries: excludeFerries || avoid.ferries,
     );
   }
 }
@@ -234,7 +234,8 @@ class OfflineRouter {
         final shape = ((trip['legs'] as List).first as Map)['shape'] as String;
         Map<String, dynamic>? edges;
         final seconds = ((trip['summary'] as Map)['time'] as num).round();
-        if (attributes && (attributesWithin == null || seconds <= attributesWithin)) {
+        // With a top speed, the attributes also tell the real time.
+        if (profile.topSpeed != null || attributes && (attributesWithin == null || seconds <= attributesWithin)) {
           try {
             edges = await _engine.traceAttributes(buildAttributesRequest(shape));
           } catch (_) {
@@ -243,7 +244,7 @@ class OfflineRouter {
         }
         RouteResult parsed;
         try {
-          parsed = parseTrip(trip, edges, profile.label);
+          parsed = parseTrip(trip, edges, profile.label, topSpeed: profile.topSpeed);
         } catch (_) {
           parsed = parseTrip(trip, null, profile.label); // odd attributes: ignore them
         }
@@ -334,6 +335,7 @@ class OfflineRouter {
             'use_tolls': p.useTolls,
             'use_distance': p.useDistance,
             if (p.shortest) 'shortest': true,
+            if (p.topSpeed != null) 'top_speed': p.topSpeed,
             'exclude_unpaved': true,
             'use_tracks': 0.0,
             'use_living_streets': 0.1,
@@ -344,7 +346,9 @@ class OfflineRouter {
         },
         if (p.dull.isNotEmpty || p.slow.isNotEmpty)
           'linear_cost_factors': [
-            for (final d in p.dull) {'shape': encodePolyline6(d.points), 'factor': 1 + d.dullness * p.dullPush},
+            for (final d in p.dull)
+              if (p.dullFactor(d.dullness) case final factor when factor > 1.03)
+                {'shape': encodePolyline6(d.points), 'factor': factor},
             for (final s in p.slow) {'shape': encodePolyline6(s.points), 'factor': s.factor},
           ],
         if (p.alternates > 0) 'alternates': p.alternates,
@@ -362,6 +366,7 @@ class OfflineRouter {
             'edge.road_class',
             'edge.names',
             'edge.speed_limit',
+            'edge.speed',
             'edge.toll',
             'edge.begin_shape_index',
             'edge.end_shape_index',
@@ -371,19 +376,35 @@ class OfflineRouter {
       };
 
   /// Converts a Valhalla trip (single leg) to the app's [RouteResult].
-  static RouteResult parseTrip(Map<String, dynamic> trip, Map<String, dynamic>? attributes, String label) {
+  /// [topSpeed]: the one the trip was asked with, taken back out of its times.
+  static RouteResult parseTrip(Map<String, dynamic> trip, Map<String, dynamic>? attributes, String label,
+      {int? topSpeed}) {
     final leg = (trip['legs'] as List).first as Map<String, dynamic>;
     final summary = trip['summary'] as Map<String, dynamic>;
     final points = decodePolyline6(leg['shape'] as String);
     final cumulated = cumulativeDistances(points);
     double at(int i) => cumulated.isEmpty ? 0 : cumulated[i.clamp(0, cumulated.length - 1)];
 
+    // Seconds counted too many before each point because of [topSpeed].
+    final extra = List.filled(points.length, 0.0);
+    if (topSpeed != null) {
+      for (final e in (attributes?['edges'] as List? ?? const []).cast<Map<String, dynamic>>()) {
+        final speed = (e['speed'] as num?)?.toDouble() ?? 0;
+        final start = (e['begin_shape_index'] as num?)?.toInt(), end = (e['end_shape_index'] as num?)?.toInt();
+        if (speed <= topSpeed || start == null || end == null || end >= points.length) continue;
+        extra[end] += (at(end) - at(start)) * 3.6 * (1 / topSpeed - 1 / speed);
+      }
+      for (var i = 1; i < extra.length; i++) {
+        extra[i] += extra[i - 1];
+      }
+    }
+
     final maneuvers = <Maneuver>[];
     final raw = (leg['maneuvers'] as List).cast<Map<String, dynamic>>();
     var elapsed = 0.0;
     for (var i = 0; i < raw.length; i++) {
       final m = raw[i];
-      final seconds = elapsed;
+      final seconds = elapsed - extra[(m['begin_shape_index'] as num).toInt().clamp(0, extra.length - 1)];
       elapsed += (m['time'] as num?)?.toDouble() ?? 0;
       final type = (m['type'] as num).toInt();
       if (type == _roundaboutExit || type == _start || type == _startRight || type == _startLeft) continue;
@@ -440,7 +461,7 @@ class OfflineRouter {
     final result = RouteResult(
       label: label,
       points: points,
-      travelTimeSeconds: (summary['time'] as num).round(),
+      travelTimeSeconds: ((summary['time'] as num) - extra.last).round(),
       trafficDelaySeconds: 0,
       lengthMeters: (summary['length'] as num).toDouble() * 1000,
       motorwayMeters: motorway,
