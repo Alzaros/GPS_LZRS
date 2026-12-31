@@ -2018,16 +2018,30 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// Small button above the trip card: search without leaving the trip.
-  Widget _buildTripSearchButton() {
+  /// Small buttons above the trip card: settings and search, without leaving
+  /// the trip. Side by side: the re-centre button is just above, and a phone
+  /// on its side has no height to spare.
+  Widget _buildTripButtons() {
     return Positioned(
       right: 16,
       bottom: MediaQuery.of(context).padding.bottom + 130 + _stopLine,
-      child: FloatingActionButton.small(
-        heroTag: 'trip-search',
-        tooltip: tr('Rechercher', 'Search'),
-        onPressed: _openPlaceSearch,
-        child: const Icon(Icons.search),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FloatingActionButton.small(
+            heroTag: 'trip-settings',
+            tooltip: tr('Réglages', 'Settings'),
+            onPressed: _openSettings,
+            child: const Icon(Icons.tune),
+          ),
+          const SizedBox(width: 8),
+          FloatingActionButton.small(
+            heroTag: 'trip-search',
+            tooltip: tr('Rechercher', 'Search'),
+            onPressed: _openPlaceSearch,
+            child: const Icon(Icons.search),
+          ),
+        ],
       ),
     );
   }
@@ -2358,13 +2372,37 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Settings changed during a trip. The road never changes by itself: they
+  /// count from the next search, made now, and a better route is offered.
+  void _applySettingsWhileDriving(int detourBefore) {
+    final fastest = _plan?.fastest;
+    if (fastest != null && _detourPercent != detourBefore) {
+      // Chill's allowance was set at departure: lengthen or shorten it.
+      _latestArrival = _latestArrival?.add(Duration(
+          seconds: chillLimitSeconds(fastest, _detourPercent) - chillLimitSeconds(fastest, detourBefore)));
+      _keepTrip();
+    }
+    _searchedAt = null;
+    _offersMutedUntil = null;
+    _dropProposal(); // made with the old settings
+    _reroute();
+  }
+
   void _openSettings() {
     final before = _routeSettings();
+    final detourBefore = _detourPercent;
+    final screen = MediaQuery.of(context);
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.9),
+      // During a trip, the next turn stays readable above the settings.
+      barrierColor: _navigating ? Colors.transparent : null,
+      constraints: BoxConstraints(
+        maxHeight: _navigating
+            ? screen.size.height - screen.padding.top - _bannerHeight - 12
+            : screen.size.height * 0.9,
+      ),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheet) {
           void update(VoidCallback f) {
@@ -2551,8 +2589,13 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
         },
       ),
     ).whenComplete(() {
+      if (!mounted) return;
+      if (_navigating) {
+        if (_routeSettings() != before) _applySettingsWhileDriving(detourBefore);
+        return;
+      }
       // Nine routes cost many TomTom requests: only when it changes something.
-      if (mounted && _destination != null && !_navigating && (_plan == null || _routeSettings() != before)) {
+      if (_destination != null && (_plan == null || _routeSettings() != before)) {
         _computeRoute();
       }
     });
@@ -2645,7 +2688,7 @@ class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
                 child: MapBanner(color: const Color(dangerZoneColor), text: _zoneText!),
               ),
             if (_navigating && !_following) _buildRecenterButton(),
-            if (_navigating && !_tripSearch) _buildTripSearchButton(),
+            if (_navigating && !_tripSearch) _buildTripButtons(),
             if (_navigating && !_tripSearch && _mode == RouteMode.chill) _buildRoadMarkButton(),
             if (_offlineStatus != null)
               Positioned(
