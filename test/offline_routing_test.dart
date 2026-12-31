@@ -172,6 +172,24 @@ void main() {
     expect(r.speedLimitAt(6000), 80);
   });
 
+  test('a top speed changes the choice of roads, not the times', () {
+    // 7.7 km in two halves, at 100 and 50 km/h, asked with 75 at most.
+    final t = trip(seconds: 600, km: 7.7);
+    final attributes = {
+      'edges': [
+        {'speed': 100, 'begin_shape_index': 0, 'end_shape_index': 1},
+        {'speed': 50, 'begin_shape_index': 1, 'end_shape_index': 2},
+      ],
+    };
+    final r = OfflineRouter.parseTrip(t, attributes, 'Balade', topSpeed: 75);
+    final tooMany = r.cumulated[1] * 3.6 * (1 / 75 - 1 / 100); // about 46 s
+    expect(r.travelTimeSeconds, closeTo(600 - tooMany, 1));
+    expect(OfflineRouter.parseTrip(t, attributes, 'Balade').travelTimeSeconds, 600);
+    final auto = OfflineRouter.buildRouteRequest(const LatLon(46, 0), const LatLon(46, 0.1),
+        EngineProfile.chill.first.withTopSpeed(75))['costing_options'] as Map;
+    expect((auto['auto'] as Map)['top_speed'], 75);
+  });
+
   test('roundabout direction from bearings', () {
     String name(num before, num after) =>
         OfflineRouter.maneuverName(26, {'bearing_before': before}, {'bearing_after': after});
@@ -209,9 +227,9 @@ void main() {
       expect(plan.chosen.travelTimeSeconds, 3480);
       expect(plan.chosen.ownEngine, isTrue);
       // Shortest-distance reference + 3 fastest + 4 Chill variants, then the
-      // search for a prettier way, which starts from a known answer (not asked
-      // again): the dull line is told, nothing better.
-      expect(engine.requests.where((r) => !r.containsKey('linear_cost_factors')).length, 8);
+      // search for a prettier way: at a low top speed first, then the dull
+      // line is told, nothing better.
+      expect(engine.requests.where((r) => !r.containsKey('linear_cost_factors')).length, 9);
       expect(engine.requests.last['linear_cost_factors'], isNotEmpty);
     });
 
